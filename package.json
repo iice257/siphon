@@ -1,0 +1,51 @@
+{
+  "name": "siphon",
+  "version": "1.0.0",
+  "description": "Universal 3-tier desktop video & audio downloader with Full Workspace, Mini Drop-Box, and Quick-Grab Tray modes.",
+  "author": "Kingsley Aremu",
+  "license": "MIT",
+  "main": "dist-electron/electron/main/index.js",
+  "scripts": {
+    "dev": "vite",
+    "dev:electron": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && tsc -p tsconfig.electron.json && electron .\"",
+    "build": "vite build",
+    "build:web": "vite build",
+    "build:electron": "tsc -p tsconfig.electron.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "vitest run",
+    "prepare:bins": "powershell -ExecutionPolicy Bypass -File scripts/prepare-binaries.ps1",
+    "pack:dir": "npm run build:electron && electron-builder --win dir",
+    "dist:win": "npm run build:electron && electron-builder --win nsis portable",
+    "sign:win": "powershell -ExecutionPolicy Bypass -File scripts/sign-release.ps1",
+    "smoke:win": "powershell -ExecutionPolicy Bypass -File scripts/smoke-packaged.ps1"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.2.5",
+    "@fontsource-variable/geist-mono": "^5.2.5",
+    "@phosphor-icons/react": "^2.1.7",
+    "cheerio": "^1.0.0",
+    "clsx": "^2.1.1",
+    "framer-motion": "^12.4.7",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwind-merge": "^3.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "4.1.4",
+    "@types/node": "^22.13.5",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "4.4.1",
+    "concurrently": "^9.1.2",
+    "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
+    "ffmpeg-static": "^5.2.0",
+    "ffprobe-static": "^3.1.0",
+    "tailwindcss": "4.1.4",
+    "typescript": "^5.7.3",
+    "vite": "6.2.6",
+    "vitest": "3.1.2",
+    "wait-on": "^8.0.2"
+  }
+}

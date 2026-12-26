@@ -1,0 +1,52 @@
+appId: com.siphon.desktop
+productName: Siphon
+copyright: Copyright © 2026 Siphon
+electronDist: node_modules/electron/dist
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - build/icon.ico
+  - build/icon.png
+  - build/tray.png
+  - package.json
+extraResources:
+  - from: resources/bin
+    to: bin
+    filter:
+      - "**/*"
+  - from: build/icon.ico
+    to: icon.ico
+  - from: build/icon.png
+    to: icon.png
+  - from: build/tray.png
+    to: tray.png
+asar: true
+win:
+  icon: build/icon.ico
+  signtoolOptions:
+    sign: ./scripts/eb-sign.cjs
+    signingHashAlgorithms:
+      - sha256
+  target:
+    - target: portable
+      arch:
+        - x64
+    - target: nsis
+      arch:
+        - x64
+  requestedExecutionLevel: asInvoker
+  verifyUpdateCodeSignature: false
+nsis:
+  artifactName: "Siphon-Setup-${version}.exe"
+  oneClick: true
+  perMachine: false
+  allowElevation: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Siphon
+  uninstallDisplayName: Siphon Video Downloader
+portable:
+  artifactName: "Siphon-Portable-${version}.exe"

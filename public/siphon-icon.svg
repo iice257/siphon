@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="128" y1="12" x2="128" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B202A"/>
+      <stop offset="55%" stop-color="#11141B"/>
+      <stop offset="100%" stop-color="#090B0E"/>
+    </linearGradient>
+    <linearGradient id="ring" x1="128" y1="12" x2="128" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="cobalt" x1="128" y1="56" x2="128" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8BC0FF"/>
+      <stop offset="50%" stop-color="#4B91FF"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="56" fill="url(#bg)"/>
+  <rect x="14" y="14" width="228" height="228" rx="54" stroke="url(#ring)" stroke-width="4"/>
+  <!-- Upper precision intake arc / chevron -->
+  <path d="M74 86L128 134L182 86" stroke="#F4F5F7" stroke-opacity="0.92" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Lower signal cobalt siphon chevron -->
+  <path d="M74 134L128 182L182 134" stroke="url(#cobalt)" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Precision base catch bar -->
+  <path d="M96 204H160" stroke="#4B91FF" stroke-opacity="0.65" stroke-width="12" stroke-linecap="round"/>
+</svg>

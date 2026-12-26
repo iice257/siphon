@@ -1,0 +1,871 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { promisify } from 'node:util';
+import type {
+  AppSettings,
+  AudioBitrate,
+  AudioFormat,
+  DownloadJob,
+  DownloadOptions,
+  VideoContainer,
+} from '../../shared/types';
+import { isDirectMediaUrl, sanitizeFilename } from '../../shared/urlUtils';
+import { killProcessTree, resolveBinary } from './binaries';
+import { getSiphonSessionCookieHeader, isCookieAccessError, resolveCookieArgs } from './cookies';
+import { matchMusicTrackToYoutube } from './musicResolver';
+import { DEFAULT_USER_AGENT } from './sniffer';
+
+const execFileAsync = promisify(execFile);
+
+interface ActiveJobHandle {
+  jobId: string;
+  abortController: AbortController;
+  child?: ChildProcess;
+  tempDir: string;
+  canceled: boolean;
+}
+
+export interface DownloadExecutorCallbacks {
+  onJobUpdated: (job: DownloadJob) => void;
+  onJobFinished?: (job: DownloadJob) => void;
+}
+
+const PROGRESS_MARKER = 'SIPHON_PROG|';
+
+function getUniqueFilePath(dir: string, baseName: string, ext: string): string {
+  const cleanExt = ext.replace(/^\./, '');
+  let candidate = path.join(dir, `${baseName}.${cleanExt}`);
+  let n = 2;
+  while (fs.existsSync(candidate)) {
+    candidate = path.join(dir, `${baseName} (${n}).${cleanExt}`);
+    n++;
+  }
+  return candidate;
+}
+
+function moveFileSafe(src: string, dest: string): void {
+  try {
+    fs.renameSync(src, dest);
+  } catch {
+    fs.copyFileSync(src, dest);
+    try {
+      fs.unlinkSync(src);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function getFfmpegAudioCodecArgs(format: AudioFormat, bitrate: AudioBitrate): string[] {
+  switch (format) {
+    case 'mp3':
+      return ['-c:a', 'libmp3lame', '-b:a', bitrate];
+    case 'm4a':
+      return ['-c:a', 'aac', '-b:a', bitrate];
+    case 'opus':
+      return ['-c:a', 'libopus', '-b:a', bitrate];
+    case 'flac':
+      return ['-c:a', 'flac'];
+    case 'wav':
+      return ['-c:a', 'pcm_s16le'];
+  }
+}
+
+function buildVideoFormatSelector(options: DownloadOptions, videoOnlyPreferred: boolean): string {
+  const h = options.resolution !== 'best' ? Number(options.resolution) : null;
+
+  if (options.specificFormatId && !options.specificFormatId.startsWith('direct-') && !options.specificFormatId.startsWith('sniffed-') && !options.specificFormatId.startsWith('hls-')) {
+    if (videoOnlyPreferred) return `${options.specificFormatId}/bestvideo/best`;
+    return `${options.specificFormatId}+bestaudio/${options.specificFormatId}/best`;
+  }
+
+  if (videoOnlyPreferred) {
+    return h
+      ? `bestvideo[height<=${h}]/best[height<=${h}]/best`
+      : 'bestvideo/best';
+  }
+
+  return h
+    ? `bestvideo[height<=${h}]+bestaudio/best[height<=${h}]/best`
+    : 'bestvideo+bestaudio/best';
+}
+
+function listMediaFilesInDir(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => !f.endsWith('.part') && !f.endsWith('.ytdl') && !f.endsWith('.temp') && !f.endsWith('.webp') && !f.endsWith('.jpg') && !f.endsWith('.png'))
+    .map((f) => path.join(dir, f))
+    .filter((p) => {
+      try {
+        return fs.statSync(p).isFile();
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => fs.statSync(b).size - fs.statSync(a).size);
+}
+
+function listSubtitleFilesInDir(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return fs
+    .readdirSync(dir)
+    .filter((f) => /\.(srt|vtt|ass)$/i.test(f))
+    .map((f) => path.join(dir, f));
+}
+
+async function probeHasStreams(
+  ffprobePath: string,
+  filePath: string
+): Promise<{ hasVideo: boolean; hasAudio: boolean }> {
+  try {
+    const { stdout } = await execFileAsync(
+      ffprobePath,
+      ['-v', 'quiet', '-print_format', 'json', '-show_streams', filePath],
+      { timeout: 10_000, windowsHide: true }
+    );
+    const parsed = JSON.parse(stdout) as { streams?: Array<{ codec_type?: string }> };
+    const streams = parsed.streams || [];
+    return {
+      hasVideo: streams.some((s) => s.codec_type === 'video'),
+      hasAudio: streams.some((s) => s.codec_type === 'audio'),
+    };
+  } catch {
+    return { hasVideo: true, hasAudio: true };
+  }
+}
+
+export class DownloadExecutor {
+  private active = new Map<string, ActiveJobHandle>();
+  private callbacks: DownloadExecutorCallbacks;
+
+  constructor(callbacks: DownloadExecutorCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  public getActiveCount(): number {
+    return this.active.size;
+  }
+
+  public isRunning(jobId: string): boolean {
+    return this.active.has(jobId);
+  }
+
+  public async cancelJob(jobId: string): Promise<void> {
+    const handle = this.active.get(jobId);
+    if (!handle) return;
+    handle.canceled = true;
+    handle.abortController.abort();
+    if (handle.child?.pid) {
+      await killProcessTree(handle.child.pid);
+    }
+    this.cleanupTempDir(handle.tempDir);
+  }
+
+  public async cancelAll(): Promise<void> {
+    await Promise.all(Array.from(this.active.keys()).map((id) => this.cancelJob(id)));
+  }
+
+  private cleanupTempDir(tempDir: string): void {
+    try {
+      if (fs.existsSync(tempDir)) {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      }
+    } catch {
+      // Retry shortly on Windows file handle release
+      setTimeout(() => {
+        try {
+          if (fs.existsSync(tempDir)) {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+          }
+        } catch {
+          // ignore
+        }
+      }, 900);
+    }
+  }
+
+  private runFfmpeg(
+    ffmpegPath: string,
+    args: string[],
+    handle: ActiveJobHandle,
+    log: (m: string) => void
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (handle.canceled) {
+        reject(new Error('Canceled'));
+        return;
+      }
+      const child = spawn(ffmpegPath, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      handle.child = child;
+      let errBuf = '';
+      child.stderr.on('data', (d: Buffer) => {
+        errBuf += d.toString('utf8');
+        if (errBuf.length > 4000) errBuf = errBuf.slice(-4000);
+      });
+      child.on('error', (err) => reject(err));
+      child.on('close', (code) => {
+        if (handle.canceled) {
+          reject(new Error('Canceled'));
+        } else if (code === 0) {
+          resolve();
+        } else {
+          const lastLine = errBuf.trim().split(/\r?\n/).slice(-3).join(' | ');
+          log(`[ffmpeg] Exited ${code}: ${lastLine}`);
+          reject(new Error(`FFmpeg failed (code ${code}): ${lastLine}`));
+        }
+      });
+    });
+  }
+
+  private runYtDlp(
+    ytDlpPath: string,
+    args: string[],
+    handle: ActiveJobHandle,
+    job: DownloadJob,
+    progressScale: { offset: number; span: number },
+    log: (m: string) => void
+  ): Promise<{ ok: boolean; stderr: string }> {
+    return new Promise((resolve) => {
+      if (handle.canceled) {
+        resolve({ ok: false, stderr: 'Canceled' });
+        return;
+      }
+      const child = spawn(ytDlpPath, args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      handle.child = child;
+
+      let stderr = '';
+      let stdoutRemainder = '';
+
+      const parseLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        if (trimmed.startsWith(PROGRESS_MARKER)) {
+          const parts = trimmed.slice(PROGRESS_MARKER.length).split('|');
+          const downloaded = Number(parts[0]);
+          const totalExact = Number(parts[1]);
+          const totalEst = Number(parts[2]);
+          const speed = Number(parts[3]);
+          const eta = Number(parts[4]);
+          const pctStr = parts[5] || '';
+          const total = Number.isFinite(totalExact) && totalExact > 0
+            ? totalExact
+            : Number.isFinite(totalEst) && totalEst > 0
+              ? totalEst
+              : undefined;
+
+          let rawPct = 0;
+          if (Number.isFinite(downloaded) && total) {
+            rawPct = Math.max(0, Math.min(100, (downloaded / total) * 100));
+          } else {
+            const m = pctStr.match(/([\d.]+)%/);
+            if (m) rawPct = Math.max(0, Math.min(100, Number(m[1])));
+          }
+
+          job.progress = Math.min(99, Math.round((progressScale.offset + (rawPct / 100) * progressScale.span) * 10) / 10);
+          if (Number.isFinite(speed) && speed > 0) job.speedBytesPerSec = speed;
+          if (Number.isFinite(eta) && eta >= 0) job.etaSeconds = eta;
+          if (Number.isFinite(downloaded) && downloaded >= 0) job.downloadedBytes = downloaded;
+          if (total) job.totalBytes = total;
+          this.callbacks.onJobUpdated({ ...job });
+        } else if (/^\[Merger\]|^\[ExtractAudio\]|^\[VideoRemuxer\]/i.test(trimmed)) {
+          job.status = job.options.outputMode === 'separate' ? 'splitting' : 'muxing';
+          job.phaseLabel = trimmed.replace(/^\[[^\]]+\]\s*/, '').slice(0, 64) || 'Processing media...';
+          log(trimmed);
+          this.callbacks.onJobUpdated({ ...job });
+        }
+      };
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutRemainder += chunk.toString('utf8');
+        const lines = stdoutRemainder.split(/\r?\n/);
+        stdoutRemainder = lines.pop() || '';
+        for (const l of lines) parseLine(l);
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        const txt = chunk.toString('utf8');
+        stderr += txt;
+        if (stderr.length > 6000) stderr = stderr.slice(-6000);
+      });
+
+      child.on('error', (err) => {
+        resolve({ ok: false, stderr: err.message });
+      });
+
+      child.on('close', (code) => {
+        if (stdoutRemainder) parseLine(stdoutRemainder);
+        if (handle.canceled) {
+          resolve({ ok: false, stderr: 'Canceled' });
+        } else {
+          resolve({ ok: code === 0, stderr });
+        }
+      });
+    });
+  }
+
+  /**
+   * Direct HTTP streaming download fallback for plain .mp4/.webm/.mp3 files when yt-dlp is unnecessary or rejects a header-signed CDN.
+   */
+  private async downloadDirectHttp(
+    url: string,
+    destPath: string,
+    handle: ActiveJobHandle,
+    job: DownloadJob,
+    settings: AppSettings,
+    progressScale: { offset: number; span: number }
+  ): Promise<void> {
+    const headers: Record<string, string> = {
+      'User-Agent': job.userAgent || DEFAULT_USER_AGENT,
+    };
+    if (job.referer) headers['Referer'] = job.referer;
+    if (settings.cookieSource === 'siphon-session') {
+      const cookieHdr = await getSiphonSessionCookieHeader(url);
+      if (cookieHdr) headers['Cookie'] = cookieHdr;
+    }
+    if (job.headers) Object.assign(headers, job.headers);
+
+    const res = await fetch(url, {
+      headers,
+      redirect: 'follow',
+      signal: handle.abortController.signal,
+    });
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status} ${res.statusText}`);
+    }
+
+    const totalHeader = res.headers.get('content-length');
+    const total = totalHeader ? Number(totalHeader) : undefined;
+    const outStream = fs.createWriteStream(destPath);
+    const reader = res.body.getReader();
+
+    let downloaded = 0;
+    let lastEmit = Date.now();
+    let lastBytes = 0;
+
+    try {
+      while (true) {
+        if (handle.canceled) throw new Error('Canceled');
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          downloaded += value.byteLength;
+          if (!outStream.write(value)) {
+            await new Promise<void>((r) => outStream.once('drain', r));
+          }
+          const now = Date.now();
+          if (now - lastEmit >= 180) {
+            const dt = (now - lastEmit) / 1000;
+            const speed = dt > 0 ? (downloaded - lastBytes) / dt : 0;
+            const rawPct = total && total > 0 ? Math.min(100, (downloaded / total) * 100) : 50;
+            job.progress = Math.min(99, Math.round((progressScale.offset + (rawPct / 100) * progressScale.span) * 10) / 10);
+            job.downloadedBytes = downloaded;
+            if (total) job.totalBytes = total;
+            job.speedBytesPerSec = speed;
+            job.etaSeconds = total && speed > 0 ? (total - downloaded) / speed : undefined;
+            this.callbacks.onJobUpdated({ ...job });
+            lastEmit = now;
+            lastBytes = downloaded;
+          }
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        outStream.end(() => resolve());
+        outStream.on('error', reject);
+      });
+    } catch (err) {
+      outStream.destroy();
+      throw err;
+    }
+  }
+
+  public async executeJob(job: DownloadJob, settings: AppSettings): Promise<void> {
+    const [ytBin, ffBin, fpBin] = await Promise.all([
+      resolveBinary('yt-dlp'),
+      resolveBinary('ffmpeg'),
+      resolveBinary('ffprobe'),
+    ]);
+
+    const baseOutputDir = job.options.perSiteSubfolder
+      ? path.join(settings.downloadDir, sanitizeFilename(job.platform, 40))
+      : settings.downloadDir;
+
+    fs.mkdirSync(baseOutputDir, { recursive: true });
+    const tempDir = path.join(baseOutputDir, `.siphon-tmp-${job.id}`);
+    fs.mkdirSync(tempDir, { recursive: true });
+
+    const handle: ActiveJobHandle = {
+      jobId: job.id,
+      abortController: new AbortController(),
+      tempDir,
+      canceled: false,
+    };
+    this.active.set(job.id, handle);
+
+    const log = (msg: string) => {
+      job.traceLog.push(msg);
+      this.callbacks.onJobUpdated({ ...job });
+    };
+
+    const safeTitle = sanitizeFilename(job.title || 'video', 110);
+    const resTag = job.options.resolution === 'best' ? 'best' : `${job.options.resolution}p`;
+    const ffmpegDir = path.dirname(ffBin.path);
+
+    const runStripAudioVideoCopy = async (inputPath: string, outPath: string): Promise<void> => {
+      try {
+        await this.runFfmpeg(ffBin.path, ['-y', '-i', inputPath, '-c:v', 'copy', '-an', outPath], handle, log);
+      } catch (copyErr) {
+        if (handle.canceled) throw copyErr;
+        log('[FFmpeg] Stream copy incompatible with container; transcoding cleanly to H.264');
+        await this.runFfmpeg(
+          ffBin.path,
+          ['-y', '-i', inputPath, '-c:v', 'libx264', '-crf', '18', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-an', outPath],
+          handle,
+          log
+        );
+      }
+    };
+
+    const commonYtArgs = async (useCookies: boolean): Promise<string[]> => {
+      const cookieRes = useCookies
+        ? await resolveCookieArgs(settings.cookieSource, settings.cookiesFilePath)
+        : { ytDlpArgs: [] };
+      const args = [
+        '--no-playlist',
+        '--no-warnings',
+        '--newline',
+        '--retries',
+        '3',
+        '--fragment-retries',
+        '3',
+        '--concurrent-fragments',
+        '4',
+        '--progress-template',
+        `download:${PROGRESS_MARKER}%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress._percent_str)s`,
+        ...cookieRes.ytDlpArgs,
+      ];
+      if (ffBin.exists) {
+        args.push('--ffmpeg-location', ffmpegDir);
+      }
+      if (job.referer) {
+        args.push('--referer', job.referer);
+      }
+      if (job.userAgent) {
+        args.push('--user-agent', job.userAgent);
+      }
+      return args;
+    };
+
+    const runYtWithCookieFallback = async (
+      extraArgs: string[],
+      scale: { offset: number; span: number }
+    ): Promise<void> => {
+      if (!ytBin.exists) throw new Error('yt-dlp binary not found.');
+      const baseArgs = await commonYtArgs(settings.cookieSource !== 'none');
+      let res = await this.runYtDlp(ytBin.path, [...baseArgs, ...extraArgs], handle, job, scale, log);
+      if (!res.ok && !handle.canceled && settings.cookieSource !== 'none' && isCookieAccessError(res.stderr)) {
+        log(`[Download] Browser cookie DB locked; retrying cleanly without browser cookies.`);
+        const fallbackArgs = await commonYtArgs(false);
+        res = await this.runYtDlp(ytBin.path, [...fallbackArgs, ...extraArgs], handle, job, scale, log);
+      }
+      if (!res.ok) {
+        throw new Error(handle.canceled ? 'Canceled' : res.stderr.trim().split(/\r?\n/).pop() || 'Download failed');
+      }
+    };
+
+    try {
+      job.outputDir = baseOutputDir;
+      job.startedAt = Date.now();
+      job.progress = 0;
+      job.error = undefined;
+
+      // Lazy music resolution for Spotify / Apple Music playlist & album tracks
+      if (job.downloadUrl.startsWith('siphon-music-match://')) {
+        job.status = 'resolving';
+        job.phaseLabel = 'Matching official YouTube Music audio...';
+        this.callbacks.onJobUpdated({ ...job });
+        const query = job.musicMatchQuery || decodeURIComponent(job.downloadUrl.slice('siphon-music-match://'.length));
+        const matched = await matchMusicTrackToYoutube(query, job.duration, handle.abortController.signal, log);
+        if (handle.canceled) throw new Error('Canceled');
+        if (!matched) {
+          throw new Error(`Could not find a matching audio stream for "${query}".`);
+        }
+        job.downloadUrl = matched.watchUrl;
+      }
+
+      const directInfo = isDirectMediaUrl(job.downloadUrl);
+      const isDirectFile =
+        directInfo.isDirect && (directInfo.kind === 'video' || directInfo.kind === 'audio');
+
+      job.status = 'downloading';
+      job.phaseLabel = 'Starting download...';
+      this.callbacks.onJobUpdated({ ...job });
+
+      // Never wrap pure audio sources (direct .mp3/.wav, Spotify, SoundCloud, Bandcamp) into .mp4 containers
+      const isPureAudioSource =
+        Boolean(job.isAudioOnly) &&
+        (directInfo.kind === 'audio' ||
+          job.platform === 'Spotify' ||
+          job.platform === 'Apple Music' ||
+          job.platform === 'SoundCloud' ||
+          job.platform === 'Bandcamp' ||
+          job.platform === 'Direct Audio');
+
+      const mode =
+        isPureAudioSource && job.options.outputMode === 'video+audio'
+          ? 'audio-only'
+          : job.options.outputMode;
+      const producedPaths: string[] = [];
+
+      // ============================================================
+      // MODE 1: VIDEO + AUDIO (MUXED)
+      // ============================================================
+      if (mode === 'video+audio') {
+        job.phaseLabel = `Downloading ${resTag} ${job.options.videoContainer.toUpperCase()}...`;
+        this.callbacks.onJobUpdated({ ...job });
+
+        if (isDirectFile) {
+          const srcExt = (new URL(job.downloadUrl).pathname.split('.').pop() || 'mp4').toLowerCase().slice(0, 5);
+          const rawPath = path.join(tempDir, `raw.${srcExt}`);
+          await this.downloadDirectHttp(job.downloadUrl, rawPath, handle, job, settings, { offset: 0, span: 85 });
+
+          const finalPath = getUniqueFilePath(baseOutputDir, safeTitle, job.options.videoContainer);
+          if (srcExt === job.options.videoContainer || !ffBin.exists) {
+            moveFileSafe(rawPath, finalPath);
+          } else {
+            job.status = 'muxing';
+            job.phaseLabel = `Remuxing to ${job.options.videoContainer.toUpperCase()}...`;
+            this.callbacks.onJobUpdated({ ...job });
+            await this.runFfmpeg(ffBin.path, ['-y', '-i', rawPath, '-c', 'copy', finalPath], handle, log);
+          }
+          producedPaths.push(finalPath);
+          job.primaryFilePath = finalPath;
+        } else {
+          const outTemplate = path.join(tempDir, 'media.%(ext)s');
+          const args = [
+            '-f',
+            buildVideoFormatSelector(job.options, false),
+            '--merge-output-format',
+            job.options.videoContainer,
+            '-o',
+            outTemplate,
+          ];
+          if (job.options.embedThumbnail && job.options.videoContainer !== 'webm') {
+            args.push('--embed-thumbnail', '--add-metadata');
+          }
+          if (job.options.downloadSubtitles) {
+            args.push('--write-subs', '--write-auto-subs', '--sub-langs', 'en.*,en', '--convert-subs', 'srt');
+          }
+          args.push(job.downloadUrl);
+
+          await runYtWithCookieFallback(args, { offset: 0, span: 94 });
+          const files = listMediaFilesInDir(tempDir);
+          if (files.length === 0) throw new Error('yt-dlp finished but produced no output file.');
+          const srcFile = files[0];
+          const finalExt = path.extname(srcFile).slice(1) || job.options.videoContainer;
+          const finalPath = getUniqueFilePath(baseOutputDir, safeTitle, finalExt);
+          moveFileSafe(srcFile, finalPath);
+          producedPaths.push(finalPath);
+          job.primaryFilePath = finalPath;
+
+          // Move any downloaded subtitle files cleanly alongside the video
+          for (const sub of listSubtitleFilesInDir(tempDir)) {
+            const subExt = path.extname(sub).slice(1);
+            const subDest = getUniqueFilePath(baseOutputDir, safeTitle, subExt);
+            moveFileSafe(sub, subDest);
+            producedPaths.push(subDest);
+          }
+        }
+      }
+
+      // ============================================================
+      // MODE 2: AUDIO ONLY (SOUND ONLY)
+      // ============================================================
+      else if (mode === 'audio-only') {
+        const audioExt = job.options.audioFormat;
+        job.phaseLabel = `Extracting audio (${audioExt.toUpperCase()} ${job.options.audioBitrate})...`;
+        this.callbacks.onJobUpdated({ ...job });
+
+        if (isDirectFile) {
+          const srcExt = (new URL(job.downloadUrl).pathname.split('.').pop() || 'mp4').toLowerCase().slice(0, 5);
+          const rawPath = path.join(tempDir, `raw.${srcExt}`);
+          await this.downloadDirectHttp(job.downloadUrl, rawPath, handle, job, settings, { offset: 0, span: 75 });
+          const finalPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, audioExt);
+          if (srcExt === audioExt) {
+            moveFileSafe(rawPath, finalPath);
+          } else {
+            if (!ffBin.exists) throw new Error('FFmpeg is required to convert direct media to audio.');
+            job.status = 'muxing';
+            job.phaseLabel = `Encoding ${audioExt.toUpperCase()} audio...`;
+            this.callbacks.onJobUpdated({ ...job });
+            await this.runFfmpeg(
+              ffBin.path,
+              ['-y', '-i', rawPath, '-vn', ...getFfmpegAudioCodecArgs(audioExt, job.options.audioBitrate), finalPath],
+              handle,
+              log
+            );
+          }
+          producedPaths.push(finalPath);
+          job.primaryFilePath = finalPath;
+          job.audioFilePath = finalPath;
+        } else {
+          const outTemplate = path.join(tempDir, 'audio.%(ext)s');
+          const args = [
+            '-f',
+            'bestaudio/best',
+            '-x',
+            '--audio-format',
+            audioExt,
+            '--audio-quality',
+            job.options.audioBitrate,
+            '-o',
+            outTemplate,
+          ];
+          if (job.options.embedThumbnail && audioExt !== 'wav') {
+            args.push('--embed-thumbnail', '--add-metadata');
+          }
+          args.push(job.downloadUrl);
+
+          await runYtWithCookieFallback(args, { offset: 0, span: 94 });
+          const files = listMediaFilesInDir(tempDir);
+          if (files.length === 0) throw new Error('Audio extraction produced no output file.');
+          const srcFile = files[0];
+          const finalExt = path.extname(srcFile).slice(1) || audioExt;
+          const finalPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, finalExt);
+          moveFileSafe(srcFile, finalPath);
+          producedPaths.push(finalPath);
+          job.primaryFilePath = finalPath;
+          job.audioFilePath = finalPath;
+        }
+      }
+
+      // ============================================================
+      // MODE 3: SEPARATE VIDEO + AUDIO FILES
+      // ============================================================
+      else if (mode === 'separate') {
+        if (!ffBin.exists) {
+          throw new Error('FFmpeg is required to output separate video and audio tracks.');
+        }
+        const vidExt: VideoContainer = job.options.videoContainer;
+        const audExt: AudioFormat = job.options.audioFormat;
+        const videoOutPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [${resTag} video]`, vidExt);
+        const audioOutPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, audExt);
+
+        if (isDirectFile) {
+          // Single download -> split into pure video + pure audio
+          const srcExt = (new URL(job.downloadUrl).pathname.split('.').pop() || 'mp4').toLowerCase().slice(0, 5);
+          const rawPath = path.join(tempDir, `raw.${srcExt}`);
+          job.phaseLabel = 'Downloading source stream for split...';
+          this.callbacks.onJobUpdated({ ...job });
+          await this.downloadDirectHttp(job.downloadUrl, rawPath, handle, job, settings, { offset: 0, span: 65 });
+
+          job.status = 'splitting';
+          job.phaseLabel = `Splitting video (${vidExt.toUpperCase()}) & audio (${audExt.toUpperCase()})...`;
+          job.progress = 72;
+          this.callbacks.onJobUpdated({ ...job });
+
+          await runStripAudioVideoCopy(rawPath, videoOutPath);
+          job.progress = 86;
+          this.callbacks.onJobUpdated({ ...job });
+
+          const streams = await probeHasStreams(fpBin.path, rawPath);
+          if (streams.hasAudio) {
+            await this.runFfmpeg(
+              ffBin.path,
+              ['-y', '-i', rawPath, '-vn', ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate), audioOutPath],
+              handle,
+              log
+            );
+            producedPaths.push(videoOutPath, audioOutPath);
+            job.primaryFilePath = videoOutPath;
+            job.audioFilePath = audioOutPath;
+          } else {
+            log('[Split] Source video had no audio track; saved clean video file.');
+            producedPaths.push(videoOutPath);
+            job.primaryFilePath = videoOutPath;
+          }
+        } else {
+          // Step 1: Download video stream
+          const vidTempDir = path.join(tempDir, 'vid');
+          const audTempDir = path.join(tempDir, 'aud');
+          fs.mkdirSync(vidTempDir, { recursive: true });
+          fs.mkdirSync(audTempDir, { recursive: true });
+
+          job.phaseLabel = `Downloading ${resTag} video track (1/2)...`;
+          this.callbacks.onJobUpdated({ ...job });
+
+          await runYtWithCookieFallback(
+            [
+              '-f',
+              buildVideoFormatSelector(job.options, true),
+              '--remux-video',
+              vidExt,
+              '-o',
+              path.join(vidTempDir, 'video.%(ext)s'),
+              job.downloadUrl,
+            ],
+            { offset: 0, span: 55 }
+          );
+
+          const vidFiles = listMediaFilesInDir(vidTempDir);
+          if (vidFiles.length === 0) throw new Error('Video track download produced no file.');
+          const rawVidFile = vidFiles[0];
+          const vidStreams = await probeHasStreams(fpBin.path, rawVidFile);
+
+          job.status = 'splitting';
+          job.phaseLabel = 'Preparing silent video track...';
+          job.progress = 60;
+          this.callbacks.onJobUpdated({ ...job });
+
+          if (vidStreams.hasAudio) {
+            // Progressive source (e.g. X/TikTok MP4) had muxed audio — split BOTH cleanly from this single file!
+            log('[Split] Progressive source detected; demuxing video & audio without second download.');
+            await runStripAudioVideoCopy(rawVidFile, videoOutPath);
+            job.progress = 80;
+            job.phaseLabel = `Extracting separate ${audExt.toUpperCase()} audio...`;
+            this.callbacks.onJobUpdated({ ...job });
+            await this.runFfmpeg(
+              ffBin.path,
+              ['-y', '-i', rawVidFile, '-vn', ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate), audioOutPath],
+              handle,
+              log
+            );
+            producedPaths.push(videoOutPath, audioOutPath);
+            job.primaryFilePath = videoOutPath;
+            job.audioFilePath = audioOutPath;
+          } else {
+            // Adaptive video-only stream — move video directly, then fetch audio-only stream (Step 2)
+            const actualVidExt = path.extname(rawVidFile).slice(1) || vidExt;
+            const cleanVidDest =
+              actualVidExt === vidExt
+                ? videoOutPath
+                : getUniqueFilePath(baseOutputDir, `${safeTitle} [${resTag} video]`, actualVidExt);
+            moveFileSafe(rawVidFile, cleanVidDest);
+            producedPaths.push(cleanVidDest);
+            job.primaryFilePath = cleanVidDest;
+
+            job.status = 'splitting';
+            job.phaseLabel = `Downloading ${audExt.toUpperCase()} audio track (2/2)...`;
+            this.callbacks.onJobUpdated({ ...job });
+
+            await runYtWithCookieFallback(
+              [
+                '-f',
+                'bestaudio/best',
+                '-x',
+                '--audio-format',
+                audExt,
+                '--audio-quality',
+                job.options.audioBitrate,
+                '-o',
+                path.join(audTempDir, 'audio.%(ext)s'),
+                job.downloadUrl,
+              ],
+              { offset: 62, span: 35 }
+            );
+
+            const audFiles = listMediaFilesInDir(audTempDir);
+            if (audFiles.length > 0) {
+              const rawAudFile = audFiles[0];
+              const actualAudExt = path.extname(rawAudFile).slice(1) || audExt;
+              const cleanAudDest =
+                actualAudExt === audExt
+                  ? audioOutPath
+                  : getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, actualAudExt);
+              moveFileSafe(rawAudFile, cleanAudDest);
+              producedPaths.push(cleanAudDest);
+              job.audioFilePath = cleanAudDest;
+            }
+          }
+        }
+      }
+
+      // ============================================================
+      // MODE 4: VIDEO ONLY (SILENT B-ROLL)
+      // ============================================================
+      else if (mode === 'video-only') {
+        const vidExt = job.options.videoContainer;
+        const finalPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [${resTag} silent]`, vidExt);
+        job.phaseLabel = `Downloading silent ${resTag} video...`;
+        this.callbacks.onJobUpdated({ ...job });
+
+        let rawVidFile: string;
+        if (isDirectFile) {
+          const srcExt = (new URL(job.downloadUrl).pathname.split('.').pop() || 'mp4').toLowerCase().slice(0, 5);
+          rawVidFile = path.join(tempDir, `raw.${srcExt}`);
+          await this.downloadDirectHttp(job.downloadUrl, rawVidFile, handle, job, settings, { offset: 0, span: 82 });
+        } else {
+          await runYtWithCookieFallback(
+            [
+              '-f',
+              buildVideoFormatSelector(job.options, true),
+              '--remux-video',
+              vidExt,
+              '-o',
+              path.join(tempDir, 'silent.%(ext)s'),
+              job.downloadUrl,
+            ],
+            { offset: 0, span: 85 }
+          );
+          const files = listMediaFilesInDir(tempDir);
+          if (files.length === 0) throw new Error('Video-only download produced no file.');
+          rawVidFile = files[0];
+        }
+
+        const streams = await probeHasStreams(fpBin.path, rawVidFile);
+        if (streams.hasAudio && ffBin.exists) {
+          job.status = 'muxing';
+          job.phaseLabel = 'Stripping audio track...';
+          this.callbacks.onJobUpdated({ ...job });
+          await runStripAudioVideoCopy(rawVidFile, finalPath);
+        } else {
+          moveFileSafe(rawVidFile, finalPath);
+        }
+        producedPaths.push(finalPath);
+        job.primaryFilePath = finalPath;
+      }
+
+      if (handle.canceled) {
+        job.status = 'canceled';
+        job.phaseLabel = 'Canceled';
+      } else {
+        job.outputPaths = producedPaths;
+        job.status = 'completed';
+        job.progress = 100;
+        job.speedBytesPerSec = undefined;
+        job.etaSeconds = 0;
+        job.phaseLabel =
+          producedPaths.length > 1
+            ? `Saved ${producedPaths.length} files`
+            : `Saved ${path.basename(producedPaths[0] || '')}`;
+        job.completedAt = Date.now();
+      }
+    } catch (err) {
+      if (handle.canceled) {
+        job.status = 'canceled';
+        job.phaseLabel = 'Canceled';
+        job.speedBytesPerSec = undefined;
+        job.etaSeconds = undefined;
+      } else {
+        job.status = 'failed';
+        job.error = err instanceof Error ? err.message : String(err);
+        job.phaseLabel = 'Failed';
+        job.speedBytesPerSec = undefined;
+        job.etaSeconds = undefined;
+        job.traceLog.push(`[Error] ${job.error}`);
+      }
+    } finally {
+      this.active.delete(job.id);
+      this.cleanupTempDir(tempDir);
+      this.callbacks.onJobUpdated({ ...job });
+      this.callbacks.onJobFinished?.({ ...job });
+    }
+  }
+}
