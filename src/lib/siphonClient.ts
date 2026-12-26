@@ -5,6 +5,7 @@ import type {
   EngineSnapshot,
   EnqueueItemRequest,
   InspectRequest,
+  JobProgressDelta,
   ProbeBatch,
   QuickGrabRequest,
   SiphonBridgeApi,
@@ -61,8 +62,36 @@ export function isDesktopRuntime(): boolean {
  * - When paired with a running Siphon Desktop Bridge (url + bearer token), proxies live snapshots & commands.
  * - When unpaired, offers direct-link inspection & browser download fallback + desktop installer guidance.
  */
+export function applyJobProgressDeltas(
+  snapshot: EngineSnapshot,
+  deltas: readonly JobProgressDelta[]
+): EngineSnapshot {
+  if (deltas.length === 0) return snapshot;
+  const deltaById = new Map<string, JobProgressDelta>();
+  for (const d of deltas) deltaById.set(d.id, d);
+
+  let changed = false;
+  const nextJobs = snapshot.jobs.map((job) => {
+    const d = deltaById.get(job.id);
+    if (!d) return job;
+    changed = true;
+    return {
+      ...job,
+      progress: d.progress,
+      phaseLabel: d.phaseLabel,
+      speedBytesPerSec: d.speedBytesPerSec,
+      etaSeconds: d.etaSeconds,
+      downloadedBytes: d.downloadedBytes,
+      totalBytes: d.totalBytes,
+    };
+  });
+
+  return changed ? { ...snapshot, jobs: nextJobs } : snapshot;
+}
+
 class WebCompanionClient implements SiphonBridgeApi {
   private listeners = new Set<(snap: EngineSnapshot) => void>();
+  private progressListeners = new Set<(deltas: JobProgressDelta[]) => void>();
   private pollTimer: number | null = null;
   private bridgeCfg: BridgeConnectionConfig = loadBridgeConfig();
   private snapshot: EngineSnapshot;
@@ -179,6 +208,13 @@ class WebCompanionClient implements SiphonBridgeApi {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  onJobProgress(listener: (deltas: JobProgressDelta[]) => void): () => void {
+    this.progressListeners.add(listener);
+    return () => {
+      this.progressListeners.delete(listener);
     };
   }
 

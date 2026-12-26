@@ -5,6 +5,7 @@ import type {
   EngineSnapshot,
   EnqueueItemRequest,
   InspectRequest,
+  JobProgressDelta,
   QuickGrabRequest,
   SiphonBridgeApi,
   WindowSurface,
@@ -19,6 +20,15 @@ const api: SiphonBridgeApi = {
     ipcRenderer.on('siphon:snapshot', handler);
     return () => {
       ipcRenderer.removeListener('siphon:snapshot', handler);
+    };
+  },
+  onJobProgress: (listener: (deltas: JobProgressDelta[]) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, deltas: JobProgressDelta[]) => {
+      listener(deltas);
+    };
+    ipcRenderer.on('siphon:jobProgress', handler);
+    return () => {
+      ipcRenderer.removeListener('siphon:jobProgress', handler);
     };
   },
   inspectInput: (req: InspectRequest) => ipcRenderer.invoke('siphon:inspectInput', req),

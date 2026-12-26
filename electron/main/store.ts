@@ -11,6 +11,8 @@ import type {
   EngineSnapshot,
   EnqueueItemRequest,
   ExtractionDepth,
+  JobProgressDelta,
+  JobStatus,
   ProbeBatch,
   QuickGrabRequest,
 } from '../../shared/types';
@@ -28,8 +30,66 @@ interface PersistedState {
   jobs: DownloadJob[];
 }
 
+export const MAX_JOBS = 150;
+export const MAX_JOB_TRACE_LOG = 60;
+export const PROGRESS_COALESCE_MS = 120;
+
+interface JobStructuralMeta {
+  status: JobStatus;
+  traceLen: number;
+  lastTraceLine?: string;
+  outputPathsLen: number;
+  primaryFilePath?: string;
+  audioFilePath?: string;
+  error?: string;
+  downloadUrl: string;
+  outputDir: string;
+  startedAt?: number;
+  completedAt?: number;
+}
+
+function trimTraceLog(traceLog: string[]): string[] {
+  if (traceLog.length <= MAX_JOB_TRACE_LOG) return traceLog;
+  return traceLog.slice(-MAX_JOB_TRACE_LOG);
+}
+
+function captureStructuralMeta(job: DownloadJob): JobStructuralMeta {
+  return {
+    status: job.status,
+    traceLen: job.traceLog.length,
+    lastTraceLine: job.traceLog.length > 0 ? job.traceLog[job.traceLog.length - 1] : undefined,
+    outputPathsLen: job.outputPaths.length,
+    primaryFilePath: job.primaryFilePath,
+    audioFilePath: job.audioFilePath,
+    error: job.error,
+    downloadUrl: job.downloadUrl,
+    outputDir: job.outputDir,
+    startedAt: job.startedAt,
+    completedAt: job.completedAt,
+  };
+}
+
+function hasStructuralChange(prev: JobStructuralMeta | undefined, next: DownloadJob): boolean {
+  if (!prev) return true;
+  const nextLastTrace = next.traceLog.length > 0 ? next.traceLog[next.traceLog.length - 1] : undefined;
+  return (
+    prev.status !== next.status ||
+    prev.traceLen !== next.traceLog.length ||
+    prev.lastTraceLine !== nextLastTrace ||
+    prev.outputPathsLen !== next.outputPaths.length ||
+    prev.primaryFilePath !== next.primaryFilePath ||
+    prev.audioFilePath !== next.audioFilePath ||
+    prev.error !== next.error ||
+    prev.downloadUrl !== next.downloadUrl ||
+    prev.outputDir !== next.outputDir ||
+    prev.startedAt !== next.startedAt ||
+    prev.completedAt !== next.completedAt
+  );
+}
+
 export interface EngineCallbacks {
   onSnapshot: (snapshot: EngineSnapshot) => void;
+  onJobProgress?: (deltas: JobProgressDelta[]) => void;
   onNotify?: (title: string, body: string, filePathToOpen?: string) => void;
   onRequestOpenWorkspacePicker?: () => void;
   sniffFn?: SniffFunction;
@@ -68,6 +128,8 @@ export class EngineStore {
   private version: string;
   private settings: AppSettings;
   private jobs: DownloadJob[] = [];
+  private jobsById = new Map<string, DownloadJob>();
+  private jobStructuralMeta = new Map<string, JobStructuralMeta>();
   private activeProbe: ProbeBatch | null = null;
   private probeAbort: AbortController | null = null;
   private clipboardPrompt: ClipboardPrompt | null = null;
@@ -85,6 +147,8 @@ export class EngineStore {
   private persistTimer: NodeJS.Timeout | null = null;
   private emitTimer: NodeJS.Timeout | null = null;
   private dirtyEmit = false;
+  private progressTimer: NodeJS.Timeout | null = null;
+  private pendingProgressDeltas = new Map<string, JobProgressDelta>();
 
   constructor(opts: {
     stateFilePath: string;
@@ -99,15 +163,16 @@ export class EngineStore {
 
     this.executor = new DownloadExecutor({
       onJobUpdated: (updated) => {
-        const idx = this.jobs.findIndex((j) => j.id === updated.id);
-        if (idx >= 0) {
-          this.jobs[idx] = updated;
-          this.scheduleEmit();
-        }
+        this.handleJobUpdated(updated);
       },
       onJobFinished: (finished) => {
-        const idx = this.jobs.findIndex((j) => j.id === finished.id);
-        if (idx >= 0) this.jobs[idx] = finished;
+        const existing = this.jobsById.get(finished.id);
+        if (existing) {
+          const cappedTrace = trimTraceLog(finished.traceLog);
+          Object.assign(existing, finished, { traceLog: cappedTrace });
+          this.jobStructuralMeta.set(existing.id, captureStructuralMeta(existing));
+        }
+        this.pendingProgressDeltas.delete(finished.id);
         this.schedulePersist();
         this.emitNow();
         if (finished.status === 'completed') {
@@ -156,18 +221,21 @@ export class EngineStore {
       }
       if (Array.isArray(parsed.jobs)) {
         // Recover any jobs that were mid-flight during an unclean restart
-        this.jobs = parsed.jobs.slice(0, 150).map((j) => {
+        this.jobs = parsed.jobs.slice(0, MAX_JOBS).map((j) => {
+          const traceLog = Array.isArray(j.traceLog) ? trimTraceLog(j.traceLog) : [];
           if (['queued', 'resolving', 'downloading', 'muxing', 'splitting'].includes(j.status)) {
             return {
               ...j,
+              traceLog,
               status: 'canceled' as const,
               phaseLabel: 'Interrupted by restart',
               speedBytesPerSec: undefined,
               etaSeconds: undefined,
             };
           }
-          return j;
+          return { ...j, traceLog };
         });
+        this.rebuildJobIndex();
       }
     } catch {
       // Corrupt state file — keep clean defaults
@@ -182,12 +250,74 @@ export class EngineStore {
     }, 350);
   }
 
+  private rebuildJobIndex(): void {
+    this.jobsById.clear();
+    this.jobStructuralMeta.clear();
+    for (const job of this.jobs) {
+      this.jobsById.set(job.id, job);
+      this.jobStructuralMeta.set(job.id, captureStructuralMeta(job));
+    }
+  }
+
+  private trimJobs(): void {
+    if (this.jobs.length > MAX_JOBS) {
+      const removed = this.jobs.splice(MAX_JOBS);
+      for (const job of removed) {
+        this.jobsById.delete(job.id);
+        this.jobStructuralMeta.delete(job.id);
+        this.pendingProgressDeltas.delete(job.id);
+      }
+    }
+  }
+
+  public handleJobUpdated(updated: DownloadJob): void {
+    const existing = this.jobsById.get(updated.id);
+    if (!existing) return;
+
+    const cappedTrace = trimTraceLog(updated.traceLog);
+    const prevMeta = this.jobStructuralMeta.get(updated.id);
+    const normalized: DownloadJob =
+      cappedTrace === updated.traceLog ? updated : { ...updated, traceLog: cappedTrace };
+    const structural = hasStructuralChange(prevMeta, normalized);
+
+    Object.assign(existing, normalized);
+    this.jobStructuralMeta.set(existing.id, captureStructuralMeta(existing));
+
+    if (structural || !this.callbacks.onJobProgress) {
+      this.pendingProgressDeltas.delete(existing.id);
+      this.scheduleEmit();
+      return;
+    }
+
+    this.pendingProgressDeltas.set(existing.id, {
+      id: existing.id,
+      progress: existing.progress,
+      phaseLabel: existing.phaseLabel,
+      speedBytesPerSec: existing.speedBytesPerSec,
+      etaSeconds: existing.etaSeconds,
+      downloadedBytes: existing.downloadedBytes,
+      totalBytes: existing.totalBytes,
+    });
+    this.scheduleProgressEmit();
+  }
+
+  private scheduleProgressEmit(): void {
+    if (this.progressTimer) return;
+    this.progressTimer = setTimeout(() => {
+      this.progressTimer = null;
+      if (this.pendingProgressDeltas.size === 0) return;
+      const deltas = Array.from(this.pendingProgressDeltas.values());
+      this.pendingProgressDeltas.clear();
+      this.callbacks.onJobProgress?.(deltas);
+    }, PROGRESS_COALESCE_MS);
+  }
+
   private persistNow(): void {
     try {
       fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true });
       const payload: PersistedState = {
         settings: this.settings,
-        jobs: this.jobs.slice(0, 150),
+        jobs: this.jobs.slice(0, MAX_JOBS),
       };
       const tmp = `${this.stateFilePath}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
@@ -215,6 +345,11 @@ export class EngineStore {
       clearTimeout(this.emitTimer);
       this.emitTimer = null;
     }
+    if (this.progressTimer) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = null;
+    }
+    this.pendingProgressDeltas.clear();
     this.callbacks.onSnapshot(this.getSnapshot());
   }
 
@@ -239,9 +374,17 @@ export class EngineStore {
     return this.settings;
   }
 
-  public setSurfaceState(patch: Partial<{ workspaceOpen: boolean; miniOpen: boolean }>): void {
-    this.surfaceState = { ...this.surfaceState, ...patch };
+  public setSurfaceState(patch: Partial<{ workspaceOpen: boolean; miniOpen: boolean }>): boolean {
+    const next = { ...this.surfaceState, ...patch };
+    if (
+      next.workspaceOpen === this.surfaceState.workspaceOpen &&
+      next.miniOpen === this.surfaceState.miniOpen
+    ) {
+      return false;
+    }
+    this.surfaceState = next;
     this.emitNow();
+    return true;
   }
 
   public setHotkeyStatus(status: { ok: boolean; hotkey: string; error?: string }): void {
@@ -386,11 +529,13 @@ export class EngineStore {
         createdAt: Date.now(),
       };
       this.jobs.unshift(job);
+      this.jobsById.set(job.id, job);
+      this.jobStructuralMeta.set(job.id, captureStructuralMeta(job));
       created.push(job);
     }
 
     if (created.length > 0) {
-      this.jobs = this.jobs.slice(0, 150);
+      this.trimJobs();
       this.schedulePersist();
       this.emitNow();
       this.pumpQueue();
@@ -472,17 +617,24 @@ export class EngineStore {
       if (!next) break;
       next.status = 'downloading';
       next.phaseLabel = 'Starting...';
+      this.jobStructuralMeta.set(next.id, captureStructuralMeta(next));
       this.emitNow();
-      this.executor.executeJob(next, this.settings).catch(() => {});
+      const workingJob: DownloadJob = {
+        ...next,
+        traceLog: [...next.traceLog],
+        outputPaths: [...next.outputPaths],
+      };
+      this.executor.executeJob(workingJob, this.settings).catch(() => {});
     }
   }
 
   public async cancelJob(jobId: string): Promise<void> {
-    const job = this.jobs.find((j) => j.id === jobId);
+    const job = this.jobsById.get(jobId);
     if (!job) return;
     if (job.status === 'queued') {
       job.status = 'canceled';
       job.phaseLabel = 'Canceled';
+      this.jobStructuralMeta.set(job.id, captureStructuralMeta(job));
       this.schedulePersist();
       this.emitNow();
       return;
@@ -492,6 +644,7 @@ export class EngineStore {
     job.phaseLabel = 'Canceled';
     job.speedBytesPerSec = undefined;
     job.etaSeconds = undefined;
+    this.jobStructuralMeta.set(job.id, captureStructuralMeta(job));
     this.schedulePersist();
     this.emitNow();
     this.pumpQueue();
@@ -502,6 +655,7 @@ export class EngineStore {
       if (j.status === 'queued') {
         j.status = 'canceled';
         j.phaseLabel = 'Canceled';
+        this.jobStructuralMeta.set(j.id, captureStructuralMeta(j));
       }
     }
     await this.executor.cancelAll();
@@ -510,7 +664,7 @@ export class EngineStore {
   }
 
   public retryJob(jobId: string, overrideOptions?: Partial<DownloadOptions>): void {
-    const prev = this.jobs.find((j) => j.id === jobId);
+    const prev = this.jobsById.get(jobId);
     if (!prev) return;
     if (['queued', 'downloading', 'muxing', 'splitting'].includes(prev.status)) return;
 
@@ -542,6 +696,9 @@ export class EngineStore {
         completedAt: undefined,
       };
       this.jobs.unshift(clone);
+      this.jobsById.set(clone.id, clone);
+      this.jobStructuralMeta.set(clone.id, captureStructuralMeta(clone));
+      this.trimJobs();
     } else {
       prev.status = 'queued';
       prev.phaseLabel = 'Queued (retry)';
@@ -553,6 +710,10 @@ export class EngineStore {
       prev.primaryFilePath = undefined;
       prev.audioFilePath = undefined;
       prev.traceLog.push('[Retry] Re-queued by user');
+      if (prev.traceLog.length > MAX_JOB_TRACE_LOG) {
+        prev.traceLog.splice(0, prev.traceLog.length - MAX_JOB_TRACE_LOG);
+      }
+      this.jobStructuralMeta.set(prev.id, captureStructuralMeta(prev));
     }
 
     this.schedulePersist();
@@ -564,6 +725,9 @@ export class EngineStore {
     if (this.executor.isRunning(jobId)) {
       await this.cancelJob(jobId);
     }
+    this.jobsById.delete(jobId);
+    this.jobStructuralMeta.delete(jobId);
+    this.pendingProgressDeltas.delete(jobId);
     this.jobs = this.jobs.filter((j) => j.id !== jobId);
     this.schedulePersist();
     this.emitNow();
@@ -573,6 +737,7 @@ export class EngineStore {
     this.jobs = this.jobs.filter((j) =>
       ['queued', 'resolving', 'downloading', 'muxing', 'splitting'].includes(j.status)
     );
+    this.rebuildJobIndex();
     this.schedulePersist();
     this.emitNow();
   }
@@ -585,6 +750,19 @@ export class EngineStore {
 
   public async shutdown(): Promise<void> {
     if (this.probeAbort) this.probeAbort.abort();
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
+    if (this.progressTimer) {
+      clearTimeout(this.progressTimer);
+      this.progressTimer = null;
+    }
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.pendingProgressDeltas.clear();
     await this.executor.cancelAll();
     this.persistNow();
   }

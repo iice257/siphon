@@ -19,7 +19,7 @@ import {
 } from '@phosphor-icons/react';
 import type { DownloadOptions, EngineSnapshot } from '@shared/types';
 import { DEFAULT_PRESETS, extractUrlsFromText } from '@shared/urlUtils';
-import { getSiphonClient, isDesktopRuntime, webCompanionClient } from '@/lib/siphonClient';
+import { applyJobProgressDeltas, getSiphonClient, isDesktopRuntime, webCompanionClient } from '@/lib/siphonClient';
 import { BridgeModal } from './components/BridgeModal';
 import { CommandIntake } from './components/CommandIntake';
 import { JobInspector } from './components/JobInspector';
@@ -87,9 +87,15 @@ export const App: React.FC = () => {
       if (mounted) setSnapshot(nextSnap);
     });
 
+    const unsubProgress = client.onJobProgress((deltas) => {
+      if (!mounted || deltas.length === 0) return;
+      setSnapshot((prev) => (prev ? applyJobProgressDeltas(prev, deltas) : prev));
+    });
+
     return () => {
       mounted = false;
       unsub();
+      unsubProgress();
     };
   }, [client]);
 

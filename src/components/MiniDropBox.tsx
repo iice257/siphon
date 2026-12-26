@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from 'react';
-import { motion } from 'framer-motion';
 import {
   ArrowDown,
   ArrowsOutSimple,
@@ -206,11 +205,7 @@ export const MiniDropBox: React.FC<MiniDropBoxProps> = ({ snapshot }) => {
           {/* Live Probing Shimmer OR Active Hardware Meter */}
           {isProbing ? (
             <div className="h-[3px] w-full bg-white/[0.05] overflow-hidden shrink-0">
-              <motion.div
-                className="h-full w-1/3 bg-gradient-to-r from-transparent via-[#FF541F] to-transparent"
-                animate={{ x: ['-100%', '320%'] }}
-                transition={{ duration: 1.15, repeat: Infinity, ease: 'easeInOut' }}
-              />
+              <div className="h-full w-1/3 bg-gradient-to-r from-transparent via-[#FF541F] to-transparent animate-siphon-shimmer" />
             </div>
           ) : leadActive ? (
             <div className="h-[3px] w-full bg-[#18181C] overflow-hidden shrink-0 relative">

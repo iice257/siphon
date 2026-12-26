@@ -37,6 +37,14 @@ export interface DownloadExecutorCallbacks {
 }
 
 const PROGRESS_MARKER = 'SIPHON_PROG|';
+const MAX_JOB_TRACE_LOG = 60;
+
+function appendTraceLine(traceLog: string[], line: string): void {
+  traceLog.push(line);
+  if (traceLog.length > MAX_JOB_TRACE_LOG) {
+    traceLog.splice(0, traceLog.length - MAX_JOB_TRACE_LOG);
+  }
+}
 
 function getUniqueFilePath(dir: string, baseName: string, ext: string): string {
   const cleanExt = ext.replace(/^\./, '');
@@ -415,7 +423,7 @@ export class DownloadExecutor {
     this.active.set(job.id, handle);
 
     const log = (msg: string) => {
-      job.traceLog.push(msg);
+      appendTraceLine(job.traceLog, msg);
       this.callbacks.onJobUpdated({ ...job });
     };
 
@@ -961,7 +969,7 @@ export class DownloadExecutor {
         job.phaseLabel = 'Failed';
         job.speedBytesPerSec = undefined;
         job.etaSeconds = undefined;
-        job.traceLog.push(`[Error] ${job.error}`);
+        appendTraceLine(job.traceLog, `[Error] ${job.error}`);
       }
     } finally {
       this.active.delete(job.id);
