@@ -40,7 +40,7 @@ function makeId(): string {
   return `media_${crypto.randomBytes(6).toString('hex')}`;
 }
 
-interface SearchCandidate {
+export interface SearchCandidate {
   id?: string;
   url?: string;
   webpage_url?: string;
@@ -50,33 +50,271 @@ interface SearchCandidate {
   duration?: number;
 }
 
+const INNERTUBE_SEARCH_URL = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
+const INNERTUBE_TIMEOUT_MS = 5_000;
+const INNERTUBE_MAX_BYTES = 2_000_000;
+const YTDLP_SEARCH_MAX_STDOUT_BYTES = 2_000_000;
+
 /**
- * Resolves a music track ("Artist - Title") to the closest matching official audio URL on YouTube/YouTube Music
- * using duration-proximity + official-channel scoring (avoiding slowed/reverb/1-hour/karaoke traps).
+ * Reads an HTTP response body as UTF-8 text while enforcing a hard byte cap
+ * during streaming so oversized payloads are aborted early instead of buffered in RAM.
  */
-export async function matchMusicTrackToYoutube(
-  query: string,
-  expectedDurationSec: number | undefined,
+export async function readTextCapped(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) {
+    const txt = await res.text();
+    return txt.slice(0, maxBytes);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let totalBytes = 0;
+  let out = '';
+  try {
+    while (totalBytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const remaining = maxBytes - totalBytes;
+        if (value.byteLength <= remaining) {
+          out += decoder.decode(value, { stream: true });
+          totalBytes += value.byteLength;
+        } else {
+          out += decoder.decode(value.subarray(0, remaining), { stream: true });
+          totalBytes += remaining;
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    }
+    out += decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+  return out;
+}
+
+export function parseDurationText(text?: string): number | undefined {
+  if (!text) return undefined;
+  const parts = text
+    .trim()
+    .split(':')
+    .map((p) => Number(p));
+  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n) || n < 0)) {
+    return undefined;
+  }
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return parts[0] * 3600 + parts[1] * 60 + parts[2];
+}
+
+function readInnertubeText(node: unknown): string {
+  if (!node || typeof node !== 'object') return '';
+  const obj = node as { simpleText?: unknown; runs?: Array<{ text?: unknown }> };
+  if (typeof obj.simpleText === 'string') return obj.simpleText;
+  if (Array.isArray(obj.runs)) {
+    return obj.runs.map((r) => (typeof r?.text === 'string' ? r.text : '')).join('');
+  }
+  return '';
+}
+
+export function parseInnertubeSearchCandidates(data: unknown, limit = 5): SearchCandidate[] {
+  if (!data || typeof data !== 'object') return [];
+  const root = data as {
+    contents?: {
+      twoColumnSearchResultsRenderer?: {
+        primaryContents?: {
+          sectionListRenderer?: {
+            contents?: Array<{
+              itemSectionRenderer?: {
+                contents?: Array<{ videoRenderer?: Record<string, unknown> }>;
+              };
+            }>;
+          };
+        };
+      };
+    };
+  };
+
+  const sections =
+    root.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+  const candidates: SearchCandidate[] = [];
+
+  for (const sec of sections) {
+    const items = sec?.itemSectionRenderer?.contents;
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      const vr = item?.videoRenderer;
+      if (!vr || typeof vr.videoId !== 'string' || !vr.videoId) continue;
+      const title = readInnertubeText(vr.title);
+      const channel =
+        readInnertubeText(vr.ownerText) ||
+        readInnertubeText(vr.longBylineText) ||
+        readInnertubeText(vr.shortBylineText);
+      const duration = parseDurationText(readInnertubeText(vr.lengthText));
+      candidates.push({
+        id: vr.videoId,
+        webpage_url: `https://www.youtube.com/watch?v=${vr.videoId}`,
+        title: title || undefined,
+        channel: channel || undefined,
+        uploader: channel || undefined,
+        duration,
+      });
+      if (candidates.length >= limit) return candidates;
+    }
+  }
+  return candidates;
+}
+
+export function scoreAndSelectBestCandidate(
+  rawEntries: SearchCandidate[],
+  cleanQuery: string,
+  expectedDurationSec: number | undefined
+): { watchUrl: string; matchedTitle?: string; score: number } | null {
+  const entries = rawEntries.filter((e) => Boolean(e && (e.url || e.webpage_url || e.id)));
+  if (entries.length === 0) return null;
+
+  const queryLow = cleanQuery.toLowerCase();
+  const penaltyWords = [
+    'slowed',
+    'reverb',
+    'nightcore',
+    'karaoke',
+    '1 hour',
+    '10 hour',
+    '8d audio',
+    'sped up',
+    'instrumental',
+    'cover',
+  ];
+
+  let best: SearchCandidate = entries[0];
+  let bestScore = -Infinity;
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    let score = 20 - i * 3;
+    const titleLow = (e.title || '').toLowerCase();
+    const chanLow = (e.channel || e.uploader || '').toLowerCase();
+
+    // Prefer auto-generated YouTube Music "Topic" tracks & VEVO / official audio
+    if (chanLow.endsWith('- topic') || chanLow.includes('vevo')) score += 28;
+    if (titleLow.includes('official audio') || titleLow.includes('provided to youtube')) score += 16;
+    if (titleLow.includes('official video')) score += 6;
+
+    // Penalize remix/cover/slowed variants unless explicitly in the track title
+    for (const w of penaltyWords) {
+      if (titleLow.includes(w) && !queryLow.includes(w)) {
+        score -= 35;
+      }
+    }
+
+    // Duration proximity is the strongest signal for studio track fidelity
+    if (expectedDurationSec && expectedDurationSec > 10 && typeof e.duration === 'number' && e.duration > 0) {
+      const diff = Math.abs(e.duration - expectedDurationSec);
+      if (diff <= 4) score += 45;
+      else if (diff <= 10) score += 30;
+      else if (diff <= 25) score += 10;
+      else if (diff > 60) score -= 40;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = e;
+    }
+  }
+
+  const watchUrl =
+    best.webpage_url ||
+    (best.url && best.url.startsWith('http')
+      ? best.url
+      : best.id
+        ? `https://music.youtube.com/watch?v=${best.id}`
+        : '');
+
+  if (!watchUrl) return null;
+  return { watchUrl, matchedTitle: best.title, score: bestScore };
+}
+
+async function searchYoutubeViaInnertube(
+  cleanQuery: string,
   signal: AbortSignal,
   log: (m: string) => void
-): Promise<{ watchUrl: string; matchedTitle?: string } | null> {
-  const yt = await resolveBinary('yt-dlp');
-  if (!yt.exists) return null;
+): Promise<SearchCandidate[]> {
+  if (signal.aborted) return [];
 
-  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), INNERTUBE_TIMEOUT_MS);
+  const onAbort = () => ctrl.abort();
+  signal.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    const res = await fetch(INNERTUBE_SEARCH_URL, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': DEFAULT_USER_AGENT,
+        'Accept-Language': 'en-US,en;q=0.9',
+        Origin: 'https://www.youtube.com',
+        Referer: 'https://www.youtube.com/',
+      },
+      body: JSON.stringify({
+        context: {
+          client: {
+            clientName: 'WEB',
+            clientVersion: '2.20250101.00.00',
+            hl: 'en',
+            gl: 'US',
+          },
+        },
+        query: `${cleanQuery} audio`,
+      }),
+    });
+
+    if (!res.ok) {
+      log(`[Music Match] Innertube returned HTTP ${res.status}; falling back to yt-dlp`);
+      return [];
+    }
+
+    const bodyText = await readTextCapped(res, INNERTUBE_MAX_BYTES);
+    const parsed = JSON.parse(bodyText);
+    const candidates = parseInnertubeSearchCandidates(parsed, 5);
+    if (candidates.length === 0) {
+      log('[Music Match] Innertube returned 0 candidates; falling back to yt-dlp');
+    }
+    return candidates;
+  } catch (err) {
+    if (!signal.aborted) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log(`[Music Match] Innertube search error (${msg}); falling back to yt-dlp`);
+    }
+    return [];
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function searchYoutubeViaYtDlp(
+  cleanQuery: string,
+  signal: AbortSignal
+): Promise<SearchCandidate[]> {
+  if (signal.aborted) return [];
+  const yt = await resolveBinary('yt-dlp');
+  if (!yt.exists) return [];
+
   const searchTerm = `ytsearch5:${cleanQuery} audio`;
-  log(`[Music Match] Searching YouTube Music audio for "${cleanQuery}"`);
 
   return new Promise((resolve) => {
+    // Discard stderr to prevent Windows pipe buffer deadlocks when stderr is unread
     const child = spawn(
       yt.path,
       ['--dump-single-json', '--flat-playlist', '--no-warnings', '--socket-timeout', '12', searchTerm],
-      { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }
+      { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] }
     );
 
-    let stdout = '';
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
     let settled = false;
-    const finish = (val: { watchUrl: string; matchedTitle?: string } | null) => {
+    const finish = (val: SearchCandidate[]) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener('abort', onAbort);
@@ -86,86 +324,71 @@ export async function matchMusicTrackToYoutube(
 
     const onAbort = () => {
       killProcessTree(child.pid).catch(() => {});
-      finish(null);
+      finish([]);
     };
     signal.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       killProcessTree(child.pid).catch(() => {});
-      finish(null);
+      finish([]);
     }, 30_000);
 
     child.stdout.on('data', (c: Buffer) => {
-      stdout += c.toString('utf8');
+      if (totalBytes >= YTDLP_SEARCH_MAX_STDOUT_BYTES) return;
+      const remaining = YTDLP_SEARCH_MAX_STDOUT_BYTES - totalBytes;
+      const slice = c.byteLength <= remaining ? c : c.subarray(0, remaining);
+      chunks.push(slice);
+      totalBytes += slice.byteLength;
     });
-    child.on('error', () => finish(null));
+    child.on('error', () => finish([]));
     child.on('close', () => {
       try {
-        const parsed = JSON.parse(stdout.trim()) as { entries?: SearchCandidate[] };
-        const entries = (parsed.entries || []).filter((e) => Boolean(e && (e.url || e.webpage_url || e.id)));
-        if (entries.length === 0) {
-          finish(null);
-          return;
-        }
-
-        const queryLow = cleanQuery.toLowerCase();
-        const penaltyWords = ['slowed', 'reverb', 'nightcore', 'karaoke', '1 hour', '10 hour', '8d audio', 'sped up', 'instrumental', 'cover'];
-
-        let best: SearchCandidate = entries[0];
-        let bestScore = -Infinity;
-
-        for (let i = 0; i < entries.length; i++) {
-          const e = entries[i];
-          let score = 20 - i * 3;
-          const titleLow = (e.title || '').toLowerCase();
-          const chanLow = (e.channel || e.uploader || '').toLowerCase();
-
-          // Prefer auto-generated YouTube Music "Topic" tracks & VEVO / official audio
-          if (chanLow.endsWith('- topic') || chanLow.includes('vevo')) score += 28;
-          if (titleLow.includes('official audio') || titleLow.includes('provided to youtube')) score += 16;
-          if (titleLow.includes('official video')) score += 6;
-
-          // Penalize remix/cover/slowed variants unless explicitly in the track title
-          for (const w of penaltyWords) {
-            if (titleLow.includes(w) && !queryLow.includes(w)) {
-              score -= 35;
-            }
-          }
-
-          // Duration proximity is the strongest signal for studio track fidelity
-          if (expectedDurationSec && expectedDurationSec > 10 && typeof e.duration === 'number' && e.duration > 0) {
-            const diff = Math.abs(e.duration - expectedDurationSec);
-            if (diff <= 4) score += 45;
-            else if (diff <= 10) score += 30;
-            else if (diff <= 25) score += 10;
-            else if (diff > 60) score -= 40;
-          }
-
-          if (score > bestScore) {
-            bestScore = score;
-            best = e;
-          }
-        }
-
-        const watchUrl =
-          best.webpage_url ||
-          (best.url && best.url.startsWith('http')
-            ? best.url
-            : best.id
-              ? `https://music.youtube.com/watch?v=${best.id}`
-              : '');
-
-        if (!watchUrl) {
-          finish(null);
-          return;
-        }
-        log(`[Music Match] Selected "${best.title || watchUrl}" (score ${bestScore})`);
-        finish({ watchUrl, matchedTitle: best.title });
+        const stdout = Buffer.concat(chunks).toString('utf8').trim();
+        const parsed = JSON.parse(stdout) as { entries?: SearchCandidate[] };
+        finish(parsed.entries || []);
       } catch {
-        finish(null);
+        finish([]);
       }
     });
   });
+}
+
+/**
+ * Resolves a music track ("Artist - Title") to the closest matching official audio URL on YouTube/YouTube Music
+ * using fast direct YouTube Innertube search with automatic yt-dlp fallback and duration-proximity + official-channel scoring.
+ */
+export async function matchMusicTrackToYoutube(
+  query: string,
+  expectedDurationSec: number | undefined,
+  signal: AbortSignal,
+  log: (m: string) => void
+): Promise<{ watchUrl: string; matchedTitle?: string } | null> {
+  if (signal.aborted) return null;
+
+  const cleanQuery = query.replace(/\s+/g, ' ').trim();
+  log(`[Music Match] Searching YouTube Music audio for "${cleanQuery}"`);
+
+  // Fast path: direct YouTube Innertube search (5s timeout, byte-capped)
+  const innertubeCandidates = await searchYoutubeViaInnertube(cleanQuery, signal, log);
+  if (signal.aborted) return null;
+
+  if (innertubeCandidates.length > 0) {
+    const selected = scoreAndSelectBestCandidate(innertubeCandidates, cleanQuery, expectedDurationSec);
+    if (selected) {
+      log(`[Music Match] Selected "${selected.matchedTitle || selected.watchUrl}" (score ${selected.score}, innertube)`);
+      return { watchUrl: selected.watchUrl, matchedTitle: selected.matchedTitle };
+    }
+  }
+
+  // Seamless fallback: yt-dlp ytsearch5
+  const ytCandidates = await searchYoutubeViaYtDlp(cleanQuery, signal);
+  if (signal.aborted || ytCandidates.length === 0) return null;
+
+  const selected = scoreAndSelectBestCandidate(ytCandidates, cleanQuery, expectedDurationSec);
+  if (!selected) return null;
+
+  log(`[Music Match] Selected "${selected.matchedTitle || selected.watchUrl}" (score ${selected.score}, yt-dlp)`);
+  return { watchUrl: selected.watchUrl, matchedTitle: selected.matchedTitle };
 }
 
 interface SpotifyEmbedEntity {
@@ -218,7 +441,7 @@ export async function resolveSpotifyMedia(
       log(`[Music · Spotify] Embed returned HTTP ${res.status}`);
       return [];
     }
-    html = await res.text();
+    html = await readTextCapped(res, 1_500_000);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);
@@ -358,7 +581,7 @@ export async function resolveAppleMusicMedia(
       headers: { 'User-Agent': DEFAULT_USER_AGENT, 'Accept-Language': 'en-US,en;q=0.9' },
     });
     if (!res.ok) return [];
-    html = (await res.text()).slice(0, 1_000_000);
+    html = await readTextCapped(res, 1_000_000);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', onAbort);

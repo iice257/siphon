@@ -29,12 +29,50 @@ export interface SniffResult {
   trace: string[];
 }
 
-interface ActiveSniffTracker {
+export interface ActiveSniffTracker {
   pageUrl: string;
   userAgent: string;
   captured: Map<string, SniffedMediaCandidate>;
-  requestHeaders: Map<number, Record<string, string>>;
+  requestReferers: Map<number, string>;
   onCandidate?: () => void;
+}
+
+export const BLOCKED_SNIFFER_RESOURCE_TYPES = new Set(['image', 'font', 'stylesheet']);
+const CANDIDATE_DEBOUNCE_AFTER_LOAD_MS = 350;
+const CANDIDATE_SETTLE_BEFORE_LOAD_MS = 1_800;
+
+export interface SnifferWebRequestLike {
+  onBeforeRequest(
+    listener: (
+      details: { id: number; url: string; resourceType: string; webContentsId?: number },
+      callback: (response: { cancel?: boolean }) => void
+    ) => void
+  ): void;
+  onBeforeSendHeaders(
+    listener: (
+      details: {
+        id: number;
+        url: string;
+        webContentsId?: number;
+        requestHeaders: Record<string, string>;
+      },
+      callback: (response: { requestHeaders?: Record<string, string> }) => void
+    ) => void
+  ): void;
+  onHeadersReceived(
+    listener: (
+      details: {
+        id: number;
+        url: string;
+        statusCode: number;
+        webContentsId?: number;
+        responseHeaders?: Record<string, string[]>;
+      },
+      callback: (response: { responseHeaders?: Record<string, string[]> }) => void
+    ) => void
+  ): void;
+  onCompleted(listener: (details: { id: number; webContentsId?: number }) => void): void;
+  onErrorOccurred(listener: (details: { id: number; webContentsId?: number }) => void): void;
 }
 
 // Single shared webRequest dispatcher keyed by webContentsId so concurrent sniffs never collide
@@ -52,33 +90,40 @@ function isIgnoredSegmentOrNoise(rawUrl: string): boolean {
   return false;
 }
 
-function ensureSnifferListeners(): void {
-  if (listenersInstalled) return;
-  listenersInstalled = true;
+export function attachSnifferWebRequestHandlers(
+  webRequest: SnifferWebRequestLike,
+  trackers: Map<number, ActiveSniffTracker>
+): void {
+  // Block heavy non-essential assets ONLY for active hidden sniffer windows (never login windows)
+  webRequest.onBeforeRequest((details, callback) => {
+    const tracker = details.webContentsId ? trackers.get(details.webContentsId) : undefined;
+    if (tracker && BLOCKED_SNIFFER_RESOURCE_TYPES.has(details.resourceType)) {
+      callback({ cancel: true });
+      return;
+    }
+    callback({ cancel: false });
+  });
 
-  const ses = session.fromPartition(SNIFFER_PARTITION);
-
-  ses.webRequest.onBeforeSendHeaders((details, callback) => {
-    const tracker = details.webContentsId ? activeTrackers.get(details.webContentsId) : undefined;
+  webRequest.onBeforeSendHeaders((details, callback) => {
+    const tracker = details.webContentsId ? trackers.get(details.webContentsId) : undefined;
     if (tracker) {
-      tracker.requestHeaders.set(details.id, { ...details.requestHeaders });
+      const refHeader = details.requestHeaders['Referer'] || details.requestHeaders['referer'];
+      if (refHeader) {
+        tracker.requestReferers.set(details.id, refHeader);
+      }
       const direct = isDirectMediaUrl(details.url);
       if (direct.isDirect && direct.kind && direct.ext && !isIgnoredSegmentOrNoise(details.url)) {
-        // Ignore raw .ts segment files unless nothing else exists later — actually skip .ts chunks >3 digits
+        // Ignore raw .ts segment files unless nothing else exists later — skip .ts chunks >=2 digits
         const isTsChunk = direct.ext === 'ts' && /\d{2,}\.ts(\?|$)/i.test(details.url);
         if (!isTsChunk) {
           const canon = canonicalizeUrl(details.url);
           if (!tracker.captured.has(canon)) {
-            const ref =
-              details.requestHeaders['Referer'] ||
-              details.requestHeaders['referer'] ||
-              tracker.pageUrl;
             tracker.captured.set(canon, {
               url: details.url,
               canonicalUrl: canon,
               kind: direct.kind,
               ext: direct.ext,
-              referer: ref,
+              referer: refHeader || tracker.pageUrl,
               userAgent: tracker.userAgent,
               source: 'network',
             });
@@ -90,51 +135,72 @@ function ensureSnifferListeners(): void {
     callback({ requestHeaders: details.requestHeaders });
   });
 
-  ses.webRequest.onHeadersReceived((details, callback) => {
-    const tracker = details.webContentsId ? activeTrackers.get(details.webContentsId) : undefined;
-    if (tracker && details.statusCode >= 200 && details.statusCode < 400 && !isIgnoredSegmentOrNoise(details.url)) {
-      const headers = details.responseHeaders || {};
-      const ctKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
-      const clKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-length');
-      const contentType = ctKey ? headers[ctKey]?.[0] : undefined;
-      const contentLengthRaw = clKey ? headers[clKey]?.[0] : undefined;
-      const contentLength = contentLengthRaw ? Number(contentLengthRaw) : undefined;
+  webRequest.onHeadersReceived((details, callback) => {
+    const tracker = details.webContentsId ? trackers.get(details.webContentsId) : undefined;
+    if (tracker) {
+      const ref = tracker.requestReferers.get(details.id) || tracker.pageUrl;
+      // Unconditionally remove tracked referer regardless of HTTP status or noise filter
+      tracker.requestReferers.delete(details.id);
 
-      const classified = classifyMediaContentType(contentType);
-      if (classified.isDirect && classified.kind && classified.ext) {
-        // Filter out tiny < 24KB non-manifest probes/beacons
-        const isTiny =
-          classified.kind !== 'hls' &&
-          classified.kind !== 'dash' &&
-          contentLength !== undefined &&
-          Number.isFinite(contentLength) &&
-          contentLength > 0 &&
-          contentLength < 24_000;
+      if (details.statusCode >= 200 && details.statusCode < 400 && !isIgnoredSegmentOrNoise(details.url)) {
+        const headers = details.responseHeaders || {};
+        const ctKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-type');
+        const clKey = Object.keys(headers).find((k) => k.toLowerCase() === 'content-length');
+        const contentType = ctKey ? headers[ctKey]?.[0] : undefined;
+        const contentLengthRaw = clKey ? headers[clKey]?.[0] : undefined;
+        const contentLength = contentLengthRaw ? Number(contentLengthRaw) : undefined;
 
-        const isTsChunk = classified.ext === 'ts' && /\d{2,}\.ts(\?|$)/i.test(details.url);
+        const classified = classifyMediaContentType(contentType);
+        if (classified.isDirect && classified.kind && classified.ext) {
+          // Filter out tiny < 24KB non-manifest probes/beacons
+          const isTiny =
+            classified.kind !== 'hls' &&
+            classified.kind !== 'dash' &&
+            contentLength !== undefined &&
+            Number.isFinite(contentLength) &&
+            contentLength > 0 &&
+            contentLength < 24_000;
 
-        if (!isTiny && !isTsChunk) {
-          const canon = canonicalizeUrl(details.url);
-          const reqHdrs = tracker.requestHeaders.get(details.id);
-          const ref = reqHdrs?.['Referer'] || reqHdrs?.['referer'] || tracker.pageUrl;
-          const existing = tracker.captured.get(canon);
-          tracker.captured.set(canon, {
-            url: details.url,
-            canonicalUrl: canon,
-            kind: classified.kind,
-            ext: classified.ext,
-            referer: existing?.referer || ref,
-            userAgent: tracker.userAgent,
-            contentLength: contentLength || existing?.contentLength,
-            source: 'network',
-          });
-          tracker.onCandidate?.();
+          const isTsChunk = classified.ext === 'ts' && /\d{2,}\.ts(\?|$)/i.test(details.url);
+
+          if (!isTiny && !isTsChunk) {
+            const canon = canonicalizeUrl(details.url);
+            const existing = tracker.captured.get(canon);
+            tracker.captured.set(canon, {
+              url: details.url,
+              canonicalUrl: canon,
+              kind: classified.kind,
+              ext: classified.ext,
+              referer: existing?.referer || ref,
+              userAgent: tracker.userAgent,
+              contentLength: contentLength || existing?.contentLength,
+              source: 'network',
+            });
+            tracker.onCandidate?.();
+          }
         }
       }
-      tracker.requestHeaders.delete(details.id);
     }
     callback({ responseHeaders: details.responseHeaders });
   });
+
+  webRequest.onCompleted((details) => {
+    const tracker = details.webContentsId ? trackers.get(details.webContentsId) : undefined;
+    tracker?.requestReferers.delete(details.id);
+  });
+
+  webRequest.onErrorOccurred((details) => {
+    const tracker = details.webContentsId ? trackers.get(details.webContentsId) : undefined;
+    tracker?.requestReferers.delete(details.id);
+  });
+}
+
+function ensureSnifferListeners(): void {
+  if (listenersInstalled) return;
+  listenersInstalled = true;
+
+  const ses = session.fromPartition(SNIFFER_PARTITION);
+  attachSnifferWebRequestHandlers(ses.webRequest, activeTrackers);
 }
 
 export async function sniffPageForMedia(
@@ -144,6 +210,7 @@ export async function sniffPageForMedia(
     settleMs?: number;
     signal?: AbortSignal;
     onLog?: (msg: string) => void;
+    _onBeforeCleanup?: (stats: { pendingHeaderEntries: number }) => void;
   } = {}
 ): Promise<SniffResult> {
   const timeoutMs = opts.timeoutMs ?? 14_000;
@@ -182,6 +249,7 @@ export async function sniffPageForMedia(
   const wcId = win.webContents.id;
   let settleTimer: NodeJS.Timeout | null = null;
   let hardTimer: NodeJS.Timeout | null = null;
+  let pageLoaded = false;
   let finished = false;
   let resolveDone!: () => void;
   const donePromise = new Promise<void>((res) => {
@@ -200,11 +268,16 @@ export async function sniffPageForMedia(
     pageUrl: url,
     userAgent: DEFAULT_USER_AGENT,
     captured: new Map(),
-    requestHeaders: new Map(),
+    requestReferers: new Map(),
     onCandidate: () => {
-      // Once we capture a stream, give the page a short settle window for any sibling videos/master manifests
-      if (!settleTimer && !finished) {
-        settleTimer = setTimeout(() => finishNow(), 2200);
+      if (finished) return;
+      if (pageLoaded) {
+        // Page already loaded: cancel any long post-load settle timer and finish after a crisp 350ms debounce
+        if (settleTimer) clearTimeout(settleTimer);
+        settleTimer = setTimeout(() => finishNow(), CANDIDATE_DEBOUNCE_AFTER_LOAD_MS);
+      } else if (!settleTimer) {
+        // Captured before did-finish-load: give the page a bounded window to finish loading or yield sibling streams
+        settleTimer = setTimeout(() => finishNow(), CANDIDATE_SETTLE_BEFORE_LOAD_MS);
       }
     },
   };
@@ -226,6 +299,7 @@ export async function sniffPageForMedia(
 
     win.webContents.once('did-finish-load', async () => {
       if (finished || win.isDestroyed()) return;
+      pageLoaded = true;
       try {
         // Gently prompt lazy video elements to load their sources without sound
         await win.webContents.executeJavaScript(
@@ -242,8 +316,13 @@ export async function sniffPageForMedia(
       } catch {
         // Ignore cross-origin / CSP eval errors
       }
-      if (!settleTimer && !finished) {
-        settleTimer = setTimeout(() => finishNow(), settleMs);
+      if (!finished) {
+        if (tracker.captured.size > 0) {
+          if (settleTimer) clearTimeout(settleTimer);
+          settleTimer = setTimeout(() => finishNow(), CANDIDATE_DEBOUNCE_AFTER_LOAD_MS);
+        } else if (!settleTimer) {
+          settleTimer = setTimeout(() => finishNow(), settleMs);
+        }
       }
     });
 
@@ -345,6 +424,7 @@ export async function sniffPageForMedia(
     return { pageTitle, thumbnail, media, iframeUrls, candidateLinks, trace };
   } finally {
     opts.signal?.removeEventListener('abort', onAbort);
+    opts._onBeforeCleanup?.({ pendingHeaderEntries: tracker.requestReferers.size });
     activeTrackers.delete(wcId);
     if (settleTimer) clearTimeout(settleTimer);
     if (hardTimer) clearTimeout(hardTimer);
@@ -392,5 +472,8 @@ export function openSiteLoginWindow(targetUrl: string): void {
 
 export async function clearSiphonSession(): Promise<void> {
   const ses = session.fromPartition(SNIFFER_PARTITION);
-  await ses.clearStorageData({ storages: ['cookies', 'localstorage'] });
+  await Promise.all([
+    ses.clearStorageData({ storages: ['cookies', 'localstorage'] }),
+    ses.clearCache(),
+  ]);
 }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,11 +42,25 @@ export async function exportSiphonSessionCookiesToNetscape(): Promise<string | n
       lines.push([domain, includeSubdomains, cookiePath, secure, String(expiry), c.name, value].join('\t'));
     }
 
-    const tmpPath = path.join(os.tmpdir(), `siphon-session-cookies-${process.pid}.txt`);
+    const tmpPath = path.join(
+      os.tmpdir(),
+      `siphon-session-cookies-${process.pid}-${crypto.randomBytes(6).toString('hex')}.txt`
+    );
     fs.writeFileSync(tmpPath, lines.join('\n'), 'utf8');
     return tmpPath;
   } catch {
     return null;
+  }
+}
+
+export function cleanupTempCookieFile(filePath?: string): void {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // ignore cleanup failure
   }
 }
 

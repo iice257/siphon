@@ -17,7 +17,12 @@ import {
   sanitizeFilename,
 } from '../../shared/urlUtils';
 import { killProcessTree, resolveBinary } from './binaries';
-import { getSiphonSessionCookieHeader, isCookieAccessError, resolveCookieArgs } from './cookies';
+import {
+  cleanupTempCookieFile,
+  getSiphonSessionCookieHeader,
+  isCookieAccessError,
+  resolveCookieArgs,
+} from './cookies';
 import { matchMusicTrackToYoutube } from './musicResolver';
 import { DEFAULT_USER_AGENT } from './sniffer';
 
@@ -77,6 +82,103 @@ function getFfmpegAudioCodecArgs(format: AudioFormat, bitrate: AudioBitrate): st
   }
 }
 
+export function canStreamCopyAudio(
+  sourceAudioCodec: string | undefined,
+  targetFormat: AudioFormat
+): boolean {
+  if (!sourceAudioCodec) return false;
+  const codec = sourceAudioCodec.toLowerCase();
+  switch (targetFormat) {
+    case 'm4a':
+      return codec === 'aac' || codec === 'alac';
+    case 'opus':
+      return codec === 'opus';
+    case 'mp3':
+      return codec === 'mp3';
+    case 'flac':
+      return codec === 'flac';
+    case 'wav':
+      return codec === 'pcm_s16le';
+    default:
+      return false;
+  }
+}
+
+export function buildSinglePassSplitArgs(params: {
+  inputPath: string;
+  videoOutPath: string;
+  audioOutPath: string;
+  audioFormat: AudioFormat;
+  audioBitrate: AudioBitrate;
+  sourceAudioCodec?: string;
+  trimInputArgs?: string[];
+  forceAudioReencode?: boolean;
+  forceVideoTranscode?: boolean;
+}): { args: string[]; audioCopied: boolean } {
+  const audioCopied =
+    !params.forceAudioReencode &&
+    canStreamCopyAudio(params.sourceAudioCodec, params.audioFormat);
+
+  const videoArgs = params.forceVideoTranscode
+    ? [
+        '-map',
+        '0:v:0',
+        '-c:v',
+        'libx264',
+        '-crf',
+        '18',
+        '-preset',
+        'veryfast',
+        '-pix_fmt',
+        'yuv420p',
+        '-an',
+        params.videoOutPath,
+      ]
+    : ['-map', '0:v:0', '-c:v', 'copy', '-an', params.videoOutPath];
+
+  const audioCodecArgs = audioCopied
+    ? ['-c:a', 'copy']
+    : getFfmpegAudioCodecArgs(params.audioFormat, params.audioBitrate);
+  const audioArgs = ['-map', '0:a:0', ...audioCodecArgs, '-vn', params.audioOutPath];
+
+  return {
+    args: ['-y', ...(params.trimInputArgs || []), '-i', params.inputPath, ...videoArgs, ...audioArgs],
+    audioCopied,
+  };
+}
+
+function quoteShlexDouble(val: string): string {
+  const clean = val.replace(/[\r\n\0]+/g, ' ').trim();
+  const escaped = clean.replace(/([\\"])/g, '\\$1');
+  return `"${escaped}"`;
+}
+
+export function buildYtDlpMetadataPostprocessorArg(
+  track: string | undefined,
+  artist: string | undefined
+): string | null {
+  const parts: string[] = [];
+  if (track && track.trim()) {
+    parts.push(`-metadata ${quoteShlexDouble(`title=${track.trim()}`)}`);
+  }
+  if (artist && artist.trim()) {
+    parts.push(`-metadata ${quoteShlexDouble(`artist=${artist.trim()}`)}`);
+  }
+  if (parts.length === 0) return null;
+  return `ffmpeg:${parts.join(' ')}`;
+}
+
+export function buildSeparateFormatSelector(options: DownloadOptions): string {
+  const videoSel = buildVideoFormatSelector(options, true);
+  let audioSel = 'bestaudio/best';
+  if (options.audioFormat === 'm4a') {
+    audioSel = 'bestaudio[ext=m4a]/bestaudio/best';
+  } else if (options.audioFormat === 'opus') {
+    audioSel = 'bestaudio[acodec=opus]/bestaudio/best';
+  }
+  return `${videoSel},${audioSel}`;
+}
+
 function buildVideoFormatSelector(options: DownloadOptions, videoOnlyPreferred: boolean): string {
   const h = options.resolution !== 'best' ? Number(options.resolution) : null;
 
@@ -120,21 +222,34 @@ function listSubtitleFilesInDir(dir: string): string[] {
     .map((f) => path.join(dir, f));
 }
 
+interface MediaStreamProbe {
+  hasVideo: boolean;
+  hasAudio: boolean;
+  videoCodec?: string;
+  audioCodec?: string;
+}
+
 async function probeHasStreams(
   ffprobePath: string,
   filePath: string
-): Promise<{ hasVideo: boolean; hasAudio: boolean }> {
+): Promise<MediaStreamProbe> {
   try {
     const { stdout } = await execFileAsync(
       ffprobePath,
       ['-v', 'quiet', '-print_format', 'json', '-show_streams', filePath],
       { timeout: 10_000, windowsHide: true }
     );
-    const parsed = JSON.parse(stdout) as { streams?: Array<{ codec_type?: string }> };
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{ codec_type?: string; codec_name?: string }>;
+    };
     const streams = parsed.streams || [];
+    const videoStream = streams.find((s) => s.codec_type === 'video');
+    const audioStream = streams.find((s) => s.codec_type === 'audio');
     return {
-      hasVideo: streams.some((s) => s.codec_type === 'video'),
-      hasAudio: streams.some((s) => s.codec_type === 'audio'),
+      hasVideo: Boolean(videoStream),
+      hasAudio: Boolean(audioStream),
+      videoCodec: videoStream?.codec_name,
+      audioCodec: audioStream?.codec_name,
     };
   } catch {
     return { hasVideo: true, hasAudio: true };
@@ -234,10 +349,10 @@ export class DownloadExecutor {
     job: DownloadJob,
     progressScale: { offset: number; span: number },
     log: (m: string) => void
-  ): Promise<{ ok: boolean; stderr: string }> {
+  ): Promise<{ ok: boolean; stderr: string; ffmpegPostprocessorRan: boolean }> {
     return new Promise((resolve) => {
       if (handle.canceled) {
-        resolve({ ok: false, stderr: 'Canceled' });
+        resolve({ ok: false, stderr: 'Canceled', ffmpegPostprocessorRan: false });
         return;
       }
       const child = spawn(ytDlpPath, args, {
@@ -248,6 +363,8 @@ export class DownloadExecutor {
 
       let stderr = '';
       let stdoutRemainder = '';
+      let ffmpegPostprocessorRan = false;
+      const MAX_STDOUT_REMAINDER = 16_384;
 
       const parseLine = (line: string) => {
         const trimmed = line.trim();
@@ -280,7 +397,14 @@ export class DownloadExecutor {
           if (Number.isFinite(downloaded) && downloaded >= 0) job.downloadedBytes = downloaded;
           if (total) job.totalBytes = total;
           this.callbacks.onJobUpdated({ ...job });
-        } else if (/^\[Merger\]|^\[ExtractAudio\]|^\[VideoRemuxer\]/i.test(trimmed)) {
+        } else if (/^\[Merger\]|^\[ExtractAudio\]|^\[VideoRemuxer\]|^\[Metadata\]|^\[EmbedThumbnail\]/i.test(trimmed)) {
+          if (
+            /^\[ExtractAudio\]\s+Destination:/i.test(trimmed) ||
+            /^\[Metadata\]\s+Adding metadata/i.test(trimmed) ||
+            /^\[EmbedThumbnail\]\s+ffmpeg:/i.test(trimmed)
+          ) {
+            ffmpegPostprocessorRan = true;
+          }
           job.status = job.options.outputMode === 'separate' ? 'splitting' : 'muxing';
           job.phaseLabel = trimmed.replace(/^\[[^\]]+\]\s*/, '').slice(0, 64) || 'Processing media...';
           log(trimmed);
@@ -290,8 +414,11 @@ export class DownloadExecutor {
 
       child.stdout.on('data', (chunk: Buffer) => {
         stdoutRemainder += chunk.toString('utf8');
-        const lines = stdoutRemainder.split(/\r?\n/);
+        const lines = stdoutRemainder.split(/\r?\n|\r/);
         stdoutRemainder = lines.pop() || '';
+        if (stdoutRemainder.length > MAX_STDOUT_REMAINDER) {
+          stdoutRemainder = stdoutRemainder.slice(-MAX_STDOUT_REMAINDER);
+        }
         for (const l of lines) parseLine(l);
       });
 
@@ -302,15 +429,15 @@ export class DownloadExecutor {
       });
 
       child.on('error', (err) => {
-        resolve({ ok: false, stderr: err.message });
+        resolve({ ok: false, stderr: err.message, ffmpegPostprocessorRan });
       });
 
       child.on('close', (code) => {
         if (stdoutRemainder) parseLine(stdoutRemainder);
         if (handle.canceled) {
-          resolve({ ok: false, stderr: 'Canceled' });
+          resolve({ ok: false, stderr: 'Canceled', ffmpegPostprocessorRan });
         } else {
-          resolve({ ok: code === 0, stderr });
+          resolve({ ok: code === 0, stderr, ffmpegPostprocessorRan });
         }
       });
     });
@@ -448,11 +575,19 @@ export class DownloadExecutor {
       return args;
     };
 
-    const buildMusicMetadataArgs = (): string[] => {
-      if (job.platform !== 'Spotify' && job.platform !== 'Apple Music') return [];
+    const parseMusicTrackAndArtist = (): { track?: string; artist?: string } => {
+      if (job.platform !== 'Spotify' && job.platform !== 'Apple Music') return {};
       const parts = job.title.split(' - ');
       const artist = parts.length > 1 ? parts[0].trim() : (job.uploader || '').trim();
       const track = parts.length > 1 ? parts.slice(1).join(' - ').trim() : job.title.trim();
+      return {
+        track: track || undefined,
+        artist: artist || undefined,
+      };
+    };
+
+    const buildMusicMetadataArgs = (): string[] => {
+      const { track, artist } = parseMusicTrackAndArtist();
       const args: string[] = [];
       if (track) args.push('-metadata', `title=${track}`);
       if (artist) args.push('-metadata', `artist=${artist}`);
@@ -498,10 +633,99 @@ export class DownloadExecutor {
       }
     };
 
-    const commonYtArgs = async (useCookies: boolean): Promise<string[]> => {
+    const runAudioExtractWithCopyFastPath = async (
+      inputPath: string,
+      outPath: string,
+      audExt: AudioFormat,
+      sourceAudioCodec: string | undefined,
+      extraInputArgs: string[] = []
+    ): Promise<void> => {
+      if (canStreamCopyAudio(sourceAudioCodec, audExt)) {
+        try {
+          await this.runFfmpeg(
+            ffBin.path,
+            ['-y', ...extraInputArgs, '-i', inputPath, '-vn', '-c:a', 'copy', outPath],
+            handle,
+            log
+          );
+          return;
+        } catch (copyErr) {
+          if (handle.canceled) throw copyErr;
+          log('[FFmpeg] Audio stream copy incompatible; re-encoding cleanly.');
+        }
+      }
+      await this.runFfmpeg(
+        ffBin.path,
+        [
+          '-y',
+          ...extraInputArgs,
+          '-i',
+          inputPath,
+          '-vn',
+          ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate),
+          outPath,
+        ],
+        handle,
+        log
+      );
+    };
+
+    const runSplitVideoAndAudio = async (
+      inputPath: string,
+      videoOutPath: string,
+      audioOutPath: string,
+      audExt: AudioFormat,
+      sourceAudioCodec: string | undefined,
+      extraInputArgs: string[] = []
+    ): Promise<void> => {
+      const { args, audioCopied } = buildSinglePassSplitArgs({
+        inputPath,
+        videoOutPath,
+        audioOutPath,
+        audioFormat: audExt,
+        audioBitrate: job.options.audioBitrate,
+        sourceAudioCodec,
+        trimInputArgs: extraInputArgs,
+      });
+      try {
+        if (audioCopied) {
+          log(`[Split] Single-pass lossless stream copy (video + ${sourceAudioCodec} -> ${audExt}).`);
+        } else {
+          log(`[Split] Single-pass multi-output demux (video copy + ${audExt} audio).`);
+        }
+        await this.runFfmpeg(ffBin.path, args, handle, log);
+      } catch (singlePassErr) {
+        if (handle.canceled) throw singlePassErr;
+        log('[Split] Single-pass split fell back to safe two-step extraction.');
+        await runStripAudioVideoCopy(inputPath, videoOutPath, extraInputArgs);
+        await this.runFfmpeg(
+          ffBin.path,
+          [
+            '-y',
+            ...extraInputArgs,
+            '-i',
+            inputPath,
+            '-vn',
+            ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate),
+            audioOutPath,
+          ],
+          handle,
+          log
+        );
+      }
+    };
+
+    const tempCookieFiles: string[] = [];
+
+    const commonYtArgs = async (
+      useCookies: boolean
+    ): Promise<{ args: string[]; tempCookieFile?: string }> => {
       const cookieRes = useCookies
         ? await resolveCookieArgs(settings.cookieSource, settings.cookiesFilePath)
-        : { ytDlpArgs: [] };
+        : { ytDlpArgs: [] as string[], tempFileToCleanup: undefined };
+      if (cookieRes.tempFileToCleanup) {
+        tempCookieFiles.push(cookieRes.tempFileToCleanup);
+      }
       const args = [
         '--no-playlist',
         '--no-warnings',
@@ -529,24 +753,34 @@ export class DownloadExecutor {
       if (ytTrim.length > 0) {
         args.push(...ytTrim);
       }
-      return args;
+      return { args, tempCookieFile: cookieRes.tempFileToCleanup };
     };
 
     const runYtWithCookieFallback = async (
       extraArgs: string[],
       scale: { offset: number; span: number }
-    ): Promise<void> => {
+    ): Promise<{ ffmpegPostprocessorRan: boolean }> => {
       if (!ytBin.exists) throw new Error('yt-dlp binary not found.');
-      const baseArgs = await commonYtArgs(settings.cookieSource !== 'none');
-      let res = await this.runYtDlp(ytBin.path, [...baseArgs, ...extraArgs], handle, job, scale, log);
+      const first = await commonYtArgs(settings.cookieSource !== 'none');
+      let res: { ok: boolean; stderr: string; ffmpegPostprocessorRan: boolean };
+      try {
+        res = await this.runYtDlp(ytBin.path, [...first.args, ...extraArgs], handle, job, scale, log);
+      } finally {
+        cleanupTempCookieFile(first.tempCookieFile);
+      }
       if (!res.ok && !handle.canceled && settings.cookieSource !== 'none' && isCookieAccessError(res.stderr)) {
         log(`[Download] Browser cookie DB locked; retrying cleanly without browser cookies.`);
-        const fallbackArgs = await commonYtArgs(false);
-        res = await this.runYtDlp(ytBin.path, [...fallbackArgs, ...extraArgs], handle, job, scale, log);
+        const fallback = await commonYtArgs(false);
+        try {
+          res = await this.runYtDlp(ytBin.path, [...fallback.args, ...extraArgs], handle, job, scale, log);
+        } finally {
+          cleanupTempCookieFile(fallback.tempCookieFile);
+        }
       }
       if (!res.ok) {
         throw new Error(handle.canceled ? 'Canceled' : res.stderr.trim().split(/\r?\n/).pop() || 'Download failed');
       }
+      return { ffmpegPostprocessorRan: res.ffmpegPostprocessorRan };
     };
 
     try {
@@ -703,6 +937,9 @@ export class DownloadExecutor {
           job.audioFilePath = finalPath;
         } else {
           const outTemplate = path.join(tempDir, 'audio.%(ext)s');
+          const { track, artist } = parseMusicTrackAndArtist();
+          const ytMetadataPpArg =
+            audioExt !== 'wav' ? buildYtDlpMetadataPostprocessorArg(track, artist) : null;
           const args = [
             '-f',
             'bestaudio/best',
@@ -717,16 +954,25 @@ export class DownloadExecutor {
           if (job.options.embedThumbnail && audioExt !== 'wav') {
             args.push('--embed-thumbnail', '--add-metadata');
           }
+          if (ytMetadataPpArg) {
+            args.push('--postprocessor-args', ytMetadataPpArg);
+          }
           args.push(job.downloadUrl);
 
-          await runYtWithCookieFallback(args, { offset: 0, span: 94 });
+          const ytRes = await runYtWithCookieFallback(args, { offset: 0, span: 94 });
           const files = listMediaFilesInDir(tempDir);
           if (files.length === 0) throw new Error('Audio extraction produced no output file.');
           const srcFile = files[0];
           const finalExt = path.extname(srcFile).slice(1) || audioExt;
           const finalPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, finalExt);
           const musicMeta = buildMusicMetadataArgs();
-          if (musicMeta.length > 0 && ffBin.exists && finalExt !== 'wav') {
+          // Skip redundant full-file FFmpeg remux when yt-dlp already invoked FFmpeg with our metadata args
+          if (
+            musicMeta.length > 0 &&
+            !ytRes.ffmpegPostprocessorRan &&
+            ffBin.exists &&
+            finalExt !== 'wav'
+          ) {
             try {
               await this.runFfmpeg(
                 ffBin.path,
@@ -759,7 +1005,7 @@ export class DownloadExecutor {
         const audioOutPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, audExt);
 
         if (isDirectFile) {
-          // Single download -> split into pure video + pure audio
+          // Single download -> single-pass split into pure video + pure audio
           const srcExt = (new URL(job.downloadUrl).pathname.split('.').pop() || 'mp4').toLowerCase().slice(0, 5);
           const rawPath = path.join(tempDir, `raw.${srcExt}`);
           job.phaseLabel = 'Downloading source stream for split...';
@@ -772,90 +1018,120 @@ export class DownloadExecutor {
           this.callbacks.onJobUpdated({ ...job });
 
           const directTrim = buildFfmpegTrimInputArgs();
-          await runStripAudioVideoCopy(rawPath, videoOutPath, directTrim);
-          job.progress = 86;
-          this.callbacks.onJobUpdated({ ...job });
-
           const streams = await probeHasStreams(fpBin.path, rawPath);
           if (streams.hasAudio) {
-            await this.runFfmpeg(
-              ffBin.path,
-              ['-y', ...directTrim, '-i', rawPath, '-vn', ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate), audioOutPath],
-              handle,
-              log
+            await runSplitVideoAndAudio(
+              rawPath,
+              videoOutPath,
+              audioOutPath,
+              audExt,
+              streams.audioCodec,
+              directTrim
             );
             producedPaths.push(videoOutPath, audioOutPath);
             job.primaryFilePath = videoOutPath;
             job.audioFilePath = audioOutPath;
           } else {
+            await runStripAudioVideoCopy(rawPath, videoOutPath, directTrim);
             log('[Split] Source video had no audio track; saved clean video file.');
             producedPaths.push(videoOutPath);
             job.primaryFilePath = videoOutPath;
           }
         } else {
-          // Step 1: Download video stream
-          const vidTempDir = path.join(tempDir, 'vid');
-          const audTempDir = path.join(tempDir, 'aud');
-          fs.mkdirSync(vidTempDir, { recursive: true });
-          fs.mkdirSync(audTempDir, { recursive: true });
+          // Single multi-format yt-dlp invocation downloads both adaptive tracks (or single progressive file) in 1 boot
+          const streamsTempDir = path.join(tempDir, 'streams');
+          fs.mkdirSync(streamsTempDir, { recursive: true });
 
-          job.phaseLabel = `Downloading ${resTag} video track (1/2)...`;
+          job.phaseLabel = `Downloading ${resTag} video & ${audExt.toUpperCase()} audio tracks...`;
           this.callbacks.onJobUpdated({ ...job });
 
           await runYtWithCookieFallback(
             [
               '-f',
-              buildVideoFormatSelector(job.options, true),
-              '--remux-video',
-              vidExt,
+              buildSeparateFormatSelector(job.options),
               '-o',
-              path.join(vidTempDir, 'video.%(ext)s'),
+              path.join(streamsTempDir, 'stream_%(format_id)s.%(ext)s'),
               job.downloadUrl,
             ],
-            { offset: 0, span: 55 }
+            { offset: 0, span: 82 }
           );
 
-          const vidFiles = listMediaFilesInDir(vidTempDir);
-          if (vidFiles.length === 0) throw new Error('Video track download produced no file.');
-          const rawVidFile = vidFiles[0];
-          const vidStreams = await probeHasStreams(fpBin.path, rawVidFile);
+          const downloadedFiles = listMediaFilesInDir(streamsTempDir);
+          if (downloadedFiles.length === 0) throw new Error('Track download produced no file.');
+
+          const probed = await Promise.all(
+            downloadedFiles.map(async (filePath) => ({
+              filePath,
+              ext: path.extname(filePath).slice(1).toLowerCase(),
+              streams: await probeHasStreams(fpBin.path, filePath),
+            }))
+          );
+
+          const videoOnlyEntry = probed.find((p) => p.streams.hasVideo && !p.streams.hasAudio);
+          const audioOnlyEntry = probed.find((p) => !p.streams.hasVideo && p.streams.hasAudio);
+          const muxedEntry = probed.find((p) => p.streams.hasVideo && p.streams.hasAudio);
 
           job.status = 'splitting';
-          job.phaseLabel = 'Preparing silent video track...';
-          job.progress = 60;
+          job.progress = 86;
           this.callbacks.onJobUpdated({ ...job });
 
-          if (vidStreams.hasAudio) {
-            // Progressive source (e.g. X/TikTok MP4) had muxed audio — split BOTH cleanly from this single file!
-            log('[Split] Progressive source detected; demuxing video & audio without second download.');
-            await runStripAudioVideoCopy(rawVidFile, videoOutPath);
-            job.progress = 80;
-            job.phaseLabel = `Extracting separate ${audExt.toUpperCase()} audio...`;
+          if (videoOnlyEntry && audioOnlyEntry) {
+            // Adaptive streams downloaded cleanly in a single yt-dlp boot!
+            job.phaseLabel = `Finalizing ${vidExt.toUpperCase()} video & ${audExt.toUpperCase()} audio...`;
             this.callbacks.onJobUpdated({ ...job });
-            await this.runFfmpeg(
-              ffBin.path,
-              ['-y', '-i', rawVidFile, '-vn', ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate), audioOutPath],
-              handle,
-              log
+
+            if (videoOnlyEntry.ext === vidExt) {
+              moveFileSafe(videoOnlyEntry.filePath, videoOutPath);
+            } else {
+              await runStripAudioVideoCopy(videoOnlyEntry.filePath, videoOutPath);
+            }
+            producedPaths.push(videoOutPath);
+            job.primaryFilePath = videoOutPath;
+
+            if (
+              audioOnlyEntry.ext === audExt &&
+              canStreamCopyAudio(audioOnlyEntry.streams.audioCodec, audExt)
+            ) {
+              moveFileSafe(audioOnlyEntry.filePath, audioOutPath);
+            } else {
+              await runAudioExtractWithCopyFastPath(
+                audioOnlyEntry.filePath,
+                audioOutPath,
+                audExt,
+                audioOnlyEntry.streams.audioCodec
+              );
+            }
+            producedPaths.push(audioOutPath);
+            job.audioFilePath = audioOutPath;
+          } else if (muxedEntry) {
+            // Progressive source (e.g. X/TikTok MP4) had muxed audio — single-pass demux!
+            log('[Split] Progressive source detected; demuxing video & audio in a single pass.');
+            job.phaseLabel = `Splitting video (${vidExt.toUpperCase()}) & audio (${audExt.toUpperCase()})...`;
+            this.callbacks.onJobUpdated({ ...job });
+            await runSplitVideoAndAudio(
+              muxedEntry.filePath,
+              videoOutPath,
+              audioOutPath,
+              audExt,
+              muxedEntry.streams.audioCodec
             );
             producedPaths.push(videoOutPath, audioOutPath);
             job.primaryFilePath = videoOutPath;
             job.audioFilePath = audioOutPath;
-          } else {
-            // Adaptive video-only stream — move video directly, then fetch audio-only stream (Step 2)
-            const actualVidExt = path.extname(rawVidFile).slice(1) || vidExt;
-            const cleanVidDest =
-              actualVidExt === vidExt
-                ? videoOutPath
-                : getUniqueFilePath(baseOutputDir, `${safeTitle} [${resTag} video]`, actualVidExt);
-            moveFileSafe(rawVidFile, cleanVidDest);
-            producedPaths.push(cleanVidDest);
-            job.primaryFilePath = cleanVidDest;
+          } else if (videoOnlyEntry) {
+            // Rare fallback: only video-only stream returned — save video and fetch audio cleanly
+            if (videoOnlyEntry.ext === vidExt) {
+              moveFileSafe(videoOnlyEntry.filePath, videoOutPath);
+            } else {
+              await runStripAudioVideoCopy(videoOnlyEntry.filePath, videoOutPath);
+            }
+            producedPaths.push(videoOutPath);
+            job.primaryFilePath = videoOutPath;
 
-            job.status = 'splitting';
-            job.phaseLabel = `Downloading ${audExt.toUpperCase()} audio track (2/2)...`;
+            const audTempDir = path.join(tempDir, 'aud');
+            fs.mkdirSync(audTempDir, { recursive: true });
+            job.phaseLabel = `Downloading ${audExt.toUpperCase()} audio track...`;
             this.callbacks.onJobUpdated({ ...job });
-
             await runYtWithCookieFallback(
               [
                 '-f',
@@ -869,9 +1145,8 @@ export class DownloadExecutor {
                 path.join(audTempDir, 'audio.%(ext)s'),
                 job.downloadUrl,
               ],
-              { offset: 62, span: 35 }
+              { offset: 88, span: 10 }
             );
-
             const audFiles = listMediaFilesInDir(audTempDir);
             if (audFiles.length > 0) {
               const rawAudFile = audFiles[0];
@@ -884,6 +1159,8 @@ export class DownloadExecutor {
               producedPaths.push(cleanAudDest);
               job.audioFilePath = cleanAudDest;
             }
+          } else {
+            throw new Error('Downloaded track did not contain a valid video stream.');
           }
         }
       }
@@ -965,6 +1242,9 @@ export class DownloadExecutor {
       }
     } finally {
       this.active.delete(job.id);
+      for (const f of tempCookieFiles) {
+        cleanupTempCookieFile(f);
+      }
       this.cleanupTempDir(tempDir);
       this.callbacks.onJobUpdated({ ...job });
       this.callbacks.onJobFinished?.({ ...job });
