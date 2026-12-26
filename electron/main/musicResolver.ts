@@ -93,7 +93,7 @@ export async function matchMusicTrackToYoutube(
     const timer = setTimeout(() => {
       killProcessTree(child.pid).catch(() => {});
       finish(null);
-    }, 20_000);
+    }, 30_000);
 
     child.stdout.on('data', (c: Buffer) => {
       stdout += c.toString('utf8');

@@ -94,50 +94,50 @@ function renderSiphonIcon(size) {
       const boxAlpha = Math.max(0, Math.min(1, 0.5 - boxD / (aa * 1.5)));
       if (boxAlpha > 0) {
         const vt = Math.max(0, Math.min(1, (ny + 0.9) / 1.8));
-        const bgR = 27 * (1 - vt) + 9 * vt;
-        const bgG = 32 * (1 - vt) + 11 * vt;
-        const bgB = 42 * (1 - vt) + 14 * vt;
+        const bgR = 29 * (1 - vt) + 8 * vt;
+        const bgG = 29 * (1 - vt) + 8 * vt;
+        const bgB = 32 * (1 - vt) + 10 * vt;
         col = blend(col, bgR, bgG, bgB, boxAlpha);
 
-        // Subtle inner ambient radial top glow (very restrained)
+        // Subtle warm carbon specular crown
         const rad = Math.hypot(nx, ny + 0.65);
-        const sheen = Math.max(0, 1 - rad / 1.35) * 0.09;
-        col = blend(col, 130, 180, 255, sheen * boxAlpha);
+        const sheen = Math.max(0, 1 - rad / 1.35) * 0.08;
+        col = blend(col, 255, 130, 88, sheen * boxAlpha);
 
-        // Crisp continuous rim highlight (smoothly fades from top to bottom)
+        // Crisp continuous rim highlight
         const rimD = Math.abs(boxD + 0.024);
         const rimBase = Math.max(0, Math.min(1, (0.017 - rimD) / (aa * 1.4)));
-        const rimIntensity = 0.22 * (1 - vt) + 0.07 * vt;
-        col = blend(col, 255, 255, 255, rimBase * rimIntensity * boxAlpha);
+        const rimIntensity = 0.24 * (1 - vt) + 0.08 * vt;
+        col = blend(col, 242, 240, 236, rimBase * rimIntensity * boxAlpha);
 
-        // Upper silver-white chevron: (-0.42, -0.33) -> (0, 0.04) -> (0.42, -0.33)
+        // Upper warm bone chevron
         const stroke = 0.082;
-        const dTopL = distToSegment(nx, ny, -0.42, -0.33, 0, 0.04);
-        const dTopR = distToSegment(nx, ny, 0, 0.04, 0.42, -0.33);
+        const dTopL = distToSegment(nx, ny, -0.42, -0.34, 0, 0.03);
+        const dTopR = distToSegment(nx, ny, 0, 0.03, 0.42, -0.34);
         const dTop = Math.min(dTopL, dTopR) - stroke;
         const topA = Math.max(0, Math.min(1, 0.5 - dTop / (aa * 1.7)));
         if (topA > 0) {
-          col = blend(col, 244, 246, 250, topA * 0.94);
+          col = blend(col, 242, 240, 236, topA * 0.96);
         }
 
-        // Lower Signal Cobalt chevron: (-0.42, 0.05) -> (0, 0.42) -> (0.42, 0.05)
+        // Lower International Signal Vermilion chevron
         const dBotL = distToSegment(nx, ny, -0.42, 0.05, 0, 0.42);
         const dBotR = distToSegment(nx, ny, 0, 0.42, 0.42, 0.05);
         const dBot = Math.min(dBotL, dBotR) - stroke;
         const botA = Math.max(0, Math.min(1, 0.5 - dBot / (aa * 1.7)));
         if (botA > 0) {
           const bt = Math.max(0, Math.min(1, (ny - 0.0) / 0.48));
-          const r = 136 * (1 - bt) + 46 * bt;
-          const g = 190 * (1 - bt) + 114 * bt;
-          const b = 255 * (1 - bt) + 240 * bt;
+          const r = 255 * (1 - bt) + 217 * bt;
+          const g = 123 * (1 - bt) + 59 * bt;
+          const b = 78 * (1 - bt) + 11 * bt;
           col = blend(col, r, g, b, botA);
         }
 
-        // Precision base catch bar: (-0.25, 0.60) -> (0.25, 0.60)
-        const dBar = distToSegment(nx, ny, -0.25, 0.60, 0.25, 0.60) - 0.046;
+        // Precision Signal Vermilion catch bar
+        const dBar = distToSegment(nx, ny, -0.25, 0.61, 0.25, 0.61) - 0.046;
         const barA = Math.max(0, Math.min(1, 0.5 - dBar / (aa * 1.7)));
         if (barA > 0) {
-          col = blend(col, 88, 152, 255, barA * 0.72);
+          col = blend(col, 255, 84, 31, barA * 0.85);
         }
       }
 

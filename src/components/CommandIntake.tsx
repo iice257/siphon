@@ -1,12 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
+import { motion, AnimatePresence } from 'framer-motion';
 import {
   ArrowDown,
   Clipboard,
-  Compass,
   FilmStrip,
   GitFork,
   MagnifyingGlass,
+  Scissors,
   SlidersHorizontal,
   SpeakerHigh,
   SpeakerSlash,
@@ -24,6 +24,8 @@ import type {
 import { extractUrlsFromText } from '@shared/urlUtils';
 
 interface CommandIntakeProps {
+  value: string;
+  onValueChange: (next: string) => void;
   options: DownloadOptions;
   onOptionsChange: (next: DownloadOptions) => void;
   isProbing: boolean;
@@ -41,7 +43,7 @@ const OUTPUT_MODES: Array<{ id: OutputMode; label: string; icon: React.ReactNode
 ];
 
 const RESOLUTIONS: Array<{ id: ResolutionTarget; label: string }> = [
-  { id: 'best', label: 'Max' },
+  { id: 'best', label: 'MAX' },
   { id: '2160', label: '4K' },
   { id: '1440', label: '1440p' },
   { id: '1080', label: '1080p' },
@@ -57,6 +59,8 @@ const DEPTH_MODES: Array<{ id: ExtractionDepth; label: string; hint: string }> =
 ];
 
 export const CommandIntake: React.FC<CommandIntakeProps> = ({
+  value,
+  onValueChange,
   options,
   onOptionsChange,
   isProbing,
@@ -65,13 +69,14 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
   onReadClipboard,
   externalInputRef,
 }) => {
-  const [text, setText] = useState('');
   const [isDragOver, setIsDragOver] = useState(false);
+  const [trimOpen, setTrimOpen] = useState(Boolean(options.clipStart || options.clipEnd));
   const localRef = useRef<HTMLTextAreaElement | null>(null);
   const inputRef = externalInputRef || localRef;
 
-  const detectedUrls = useMemo(() => extractUrlsFromText(text), [text]);
+  const detectedUrls = useMemo(() => extractUrlsFromText(value), [value]);
   const hasValidUrl = detectedUrls.length > 0;
+  const hasTrimActive = Boolean(options.clipStart?.trim() || options.clipEnd?.trim());
 
   // Global Ctrl+K focus shortcut
   useEffect(() => {
@@ -89,7 +94,7 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
   const handlePasteClipboard = async () => {
     const clip = await onReadClipboard();
     if (clip && clip.trim()) {
-      setText((prev) => (prev.trim() ? `${prev.trim()}\n${clip.trim()}` : clip.trim()));
+      onValueChange(value.trim() ? `${value.trim()}\n${clip.trim()}` : clip.trim());
       inputRef.current?.focus();
     }
   };
@@ -97,12 +102,11 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!hasValidUrl) return;
+      if (!hasValidUrl || isProbing) return;
       if (e.ctrlKey || e.metaKey) {
-        onInspect(text);
+        onInspect(value);
       } else {
-        onGrabNow(text);
-        setText('');
+        onGrabNow(value);
       }
     }
   };
@@ -113,7 +117,7 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
     const dropped =
       e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain') || '';
     if (dropped.trim()) {
-      setText((prev) => (prev.trim() ? `${prev.trim()}\n${dropped.trim()}` : dropped.trim()));
+      onValueChange(value.trim() ? `${value.trim()}\n${dropped.trim()}` : dropped.trim());
       inputRef.current?.focus();
     }
   };
@@ -130,56 +134,70 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
       onDragLeave={() => setIsDragOver(false)}
       onDrop={handleDrop}
       className={`bezel-outer transition-all duration-300 ${
-        isDragOver ? 'ring-1 ring-[#4B91FF]/70 border-[#4B91FF]/60' : ''
+        isDragOver ? 'ring-1 ring-[#FF541F]/80 border-[#FF541F]/70' : ''
       }`}
     >
       <div className="bezel-inner overflow-hidden">
-        {/* Top URL Intake Textarea */}
-        <div className="relative px-4 pt-3.5 pb-2.5">
-          <div className="flex items-start gap-3">
-            <div className="mt-1 w-7 h-7 rounded-lg bg-[#4B91FF]/12 border border-[#4B91FF]/25 flex items-center justify-center text-[#78B0FF] shrink-0">
-              <Compass size={15} weight="regular" />
+        {/* Top Recessed Hardware Intake Slot */}
+        <div className="px-3.5 pt-3.5 pb-2.5">
+          <div className="hardware-well rounded-[10px] px-3.5 py-2.5 flex items-start gap-3 transition-colors focus-within:border-[#FF541F]/45">
+            {/* Live Signal Intake LED */}
+            <div className="mt-1.5 flex flex-col items-center gap-1 shrink-0">
+              <span
+                className={`w-2 h-2 rounded-full transition-colors ${
+                  isProbing
+                    ? 'bg-[#FF541F] animate-siphon-pulse shadow-[0_0_8px_rgba(255,84,31,0.65)]'
+                    : hasValidUrl
+                      ? 'bg-[#38D399]'
+                      : 'bg-[#3D3C39]'
+                }`}
+              />
+              <span className="font-mono text-[8.5px] uppercase tracking-[0.12em] text-[#5B5954]">
+                IN
+              </span>
             </div>
 
             <div className="flex-1 min-w-0">
               <textarea
                 ref={inputRef}
-                rows={text.includes('\n') ? Math.min(4, text.split('\n').length) : 1}
-                value={text}
-                onChange={(e) => setText(e.target.value)}
+                rows={value.includes('\n') ? Math.min(4, value.split('\n').length) : 1}
+                value={value}
+                onChange={(e) => onValueChange(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Paste any video, YouTube Music, Spotify, X/TikTok link, direct .mp4/.mp3/.m3u8, or page URL..."
-                className="w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-[#F4F5F7] placeholder:text-[#5B6270] focus:outline-none"
+                placeholder="Paste any video, X, TikTok, YouTube Music, Spotify, direct .mp4/.mp3/.m3u8, or page URL..."
+                className="w-full resize-none bg-transparent text-[13.5px] leading-relaxed text-[#F2F0EC] placeholder:text-[#5B5954] focus:outline-none"
               />
 
               <div className="mt-1.5 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[11px] text-[#6A7282]">
+                <div className="flex items-center gap-2 text-[11px] text-[#6D6A64]">
                   {hasValidUrl ? (
-                    <span className="font-mono text-[#85B8FF] bg-[#4B91FF]/12 border border-[#4B91FF]/25 px-2 py-0.5 rounded-md">
-                      {detectedUrls.length} URL{detectedUrls.length > 1 ? 's' : ''} ready
+                    <span className="font-mono text-[10.5px] text-[#6EE7B7] bg-[#38D399]/10 border border-[#38D399]/25 px-2 py-0.5 rounded">
+                      {detectedUrls.length} SIGNAL{detectedUrls.length > 1 ? 'S' : ''} LOCKED
                     </span>
                   ) : (
-                    <span>
-                      Press <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[#9AA2B1]">Ctrl+K</kbd> to focus · <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[#9AA2B1]">Enter</kbd> to grab · <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[#9AA2B1]">Ctrl+Enter</kbd> to inspect
+                    <span className="hidden sm:inline">
+                      <kbd className="font-mono text-[9.5px] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08] text-[#94918A]">Ctrl+V</kbd> anywhere ·{' '}
+                      <kbd className="font-mono text-[9.5px] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08] text-[#94918A]">Enter</kbd> capture ·{' '}
+                      <kbd className="font-mono text-[9.5px] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08] text-[#94918A]">Ctrl+Enter</kbd> inspect
                     </span>
                   )}
                 </div>
 
                 <div className="flex items-center gap-1.5">
-                  {text && (
+                  {value && (
                     <button
                       type="button"
-                      onClick={() => setText('')}
-                      className="h-6 px-2 rounded-md text-[11px] text-[#8E95A3] hover:text-[#F4F5F7] hover:bg-white/[0.06] flex items-center gap-1 transition-colors"
+                      onClick={() => onValueChange('')}
+                      className="h-6 px-2 rounded text-[10.5px] font-mono uppercase tracking-[0.06em] text-[#8B8881] hover:text-[#F2F0EC] hover:bg-white/[0.06] flex items-center gap-1 transition-colors"
                     >
                       <X size={11} />
-                      <span>Clear</span>
+                      <span>Clr</span>
                     </button>
                   )}
                   <button
                     type="button"
                     onClick={handlePasteClipboard}
-                    className="h-6 px-2 rounded-md text-[11px] text-[#9AA2B1] hover:text-[#F4F5F7] bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] flex items-center gap-1 transition-colors"
+                    className="h-6 px-2 rounded text-[10.5px] font-mono uppercase tracking-[0.06em] text-[#A9A69E] hover:text-[#F2F0EC] milled-key flex items-center gap-1 transition-colors"
                   >
                     <Clipboard size={11} />
                     <span>Paste</span>
@@ -190,11 +208,65 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
           </div>
         </div>
 
-        {/* Recessed Precision Format & Extraction Control Rail */}
-        <div className="border-t border-white/[0.06] bg-[#0D0F13]/85 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        {/* Optional Collapsible Clip Trim Bar (Start -> End Cut) */}
+        <AnimatePresence initial={false}>
+          {trimOpen && (
+            <motion.div
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: 'auto' }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={{ duration: 0.18, ease: [0.32, 0.72, 0, 1] }}
+              className="overflow-hidden border-t border-white/[0.06] bg-[#0B0B0D]"
+            >
+              <div className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2.5 text-[11.5px]">
+                <div className="flex items-center gap-2">
+                  <Scissors size={13} className="text-[#FF7447]" />
+                  <span className="font-mono text-[10.5px] uppercase tracking-[0.08em] text-[#94918A]">
+                    Clip Range
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={options.clipStart || ''}
+                      onChange={(e) => onOptionsChange({ ...options, clipStart: e.target.value })}
+                      placeholder="0:00"
+                      aria-label="Clip start timestamp"
+                      className="w-20 h-7 px-2 rounded bg-[#060607] border border-white/[0.08] font-mono text-[11.5px] text-[#F2F0EC] placeholder:text-[#55534E] focus:outline-none focus:border-[#FF541F]/60"
+                    />
+                    <span className="font-mono text-[10px] text-[#5B5954]">→</span>
+                    <input
+                      type="text"
+                      value={options.clipEnd || ''}
+                      onChange={(e) => onOptionsChange({ ...options, clipEnd: e.target.value })}
+                      placeholder="end"
+                      aria-label="Clip end timestamp"
+                      className="w-20 h-7 px-2 rounded bg-[#060607] border border-white/[0.08] font-mono text-[11.5px] text-[#F2F0EC] placeholder:text-[#55534E] focus:outline-none focus:border-[#FF541F]/60"
+                    />
+                  </div>
+                  <span className="text-[11px] text-[#6D6A64] hidden md:inline">
+                    Accepts SS, MM:SS, or HH:MM:SS — cuts cleanly via yt-dlp / FFmpeg
+                  </span>
+                </div>
+
+                {hasTrimActive && (
+                  <button
+                    type="button"
+                    onClick={() => onOptionsChange({ ...options, clipStart: '', clipEnd: '' })}
+                    className="font-mono text-[10.5px] text-[#94918A] hover:text-[#F2F0EC]"
+                  >
+                    Reset Trim
+                  </button>
+                )}
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Precision Hardware Control Rail */}
+        <div className="border-t border-white/[0.06] bg-[#0C0C0E] px-3 py-2 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
-            {/* Output Mode Segmented Control */}
-            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090A0D] border border-white/[0.06]">
+            {/* Output Mode Selector */}
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#060607] border border-white/[0.07]">
               {OUTPUT_MODES.map((m) => {
                 const active = options.outputMode === m.id;
                 return (
@@ -203,18 +275,18 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
                     type="button"
                     onClick={() => onOptionsChange({ ...options, outputMode: m.id })}
                     className={`relative h-7 px-2 rounded-md text-[11px] font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
-                      active ? 'text-[#F4F5F7]' : 'text-[#7C8494] hover:text-[#C8CDD6]'
+                      active ? 'text-[#F2F0EC]' : 'text-[#7C7973] hover:text-[#D1CEC7]'
                     }`}
                   >
                     {active && (
                       <motion.span
                         layoutId="intake-output-mode"
                         transition={{ type: 'spring', stiffness: 460, damping: 34 }}
-                        className="absolute inset-0 rounded-md bg-white/[0.09] border border-white/[0.11] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                        className="absolute inset-0 rounded-md bg-[#1B1B1F] border border-white/[0.12] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
                       />
                     )}
                     <span className="relative z-10 flex items-center gap-1">
-                      {m.icon}
+                      <span className={active ? 'text-[#FF6D3E]' : ''}>{m.icon}</span>
                       <span>{m.label}</span>
                     </span>
                   </button>
@@ -222,19 +294,19 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
               })}
             </div>
 
-            {/* Resolution Selector */}
+            {/* Resolution + Container */}
             {showVideoControls && (
-              <div className="inline-flex items-center gap-1 px-2 h-8 rounded-lg bg-[#090A0D] border border-white/[0.06]">
+              <div className="inline-flex items-center gap-1 px-2 h-8 rounded-lg bg-[#060607] border border-white/[0.07]">
                 <select
                   aria-label="Target Resolution"
                   value={options.resolution}
                   onChange={(e) =>
                     onOptionsChange({ ...options, resolution: e.target.value as ResolutionTarget })
                   }
-                  className="bg-transparent font-mono text-[11px] text-[#E4E7EC] focus:outline-none cursor-pointer"
+                  className="bg-transparent font-mono text-[11px] text-[#F2F0EC] focus:outline-none cursor-pointer"
                 >
                   {RESOLUTIONS.map((r) => (
-                    <option key={r.id} value={r.id} className="bg-[#121419] text-[#F4F5F7]">
+                    <option key={r.id} value={r.id} className="bg-[#121215] text-[#F2F0EC]">
                       {r.label}
                     </option>
                   ))}
@@ -246,31 +318,31 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
                   onChange={(e) =>
                     onOptionsChange({ ...options, videoContainer: e.target.value as VideoContainer })
                   }
-                  className="bg-transparent font-mono text-[11px] uppercase text-[#9AA2B1] focus:outline-none cursor-pointer"
+                  className="bg-transparent font-mono text-[11px] uppercase text-[#94918A] focus:outline-none cursor-pointer"
                 >
-                  <option value="mp4" className="bg-[#121419]">MP4</option>
-                  <option value="mkv" className="bg-[#121419]">MKV</option>
-                  <option value="webm" className="bg-[#121419]">WEBM</option>
+                  <option value="mp4" className="bg-[#121215]">MP4</option>
+                  <option value="mkv" className="bg-[#121215]">MKV</option>
+                  <option value="webm" className="bg-[#121215]">WEBM</option>
                 </select>
               </div>
             )}
 
-            {/* Audio Codec / Bitrate Selector */}
+            {/* Audio Codec + Bitrate */}
             {showAudioControls && (
-              <div className="inline-flex items-center gap-1 px-2 h-8 rounded-lg bg-[#090A0D] border border-white/[0.06]">
+              <div className="inline-flex items-center gap-1 px-2 h-8 rounded-lg bg-[#060607] border border-white/[0.07]">
                 <select
                   aria-label="Audio Format"
                   value={options.audioFormat}
                   onChange={(e) =>
                     onOptionsChange({ ...options, audioFormat: e.target.value as AudioFormat })
                   }
-                  className="bg-transparent font-mono text-[11px] uppercase text-[#E4E7EC] focus:outline-none cursor-pointer"
+                  className="bg-transparent font-mono text-[11px] uppercase text-[#F2F0EC] focus:outline-none cursor-pointer"
                 >
-                  <option value="m4a" className="bg-[#121419]">M4A</option>
-                  <option value="mp3" className="bg-[#121419]">MP3</option>
-                  <option value="wav" className="bg-[#121419]">WAV</option>
-                  <option value="flac" className="bg-[#121419]">FLAC</option>
-                  <option value="opus" className="bg-[#121419]">OPUS</option>
+                  <option value="m4a" className="bg-[#121215]">M4A</option>
+                  <option value="mp3" className="bg-[#121215]">MP3</option>
+                  <option value="wav" className="bg-[#121215]">WAV</option>
+                  <option value="flac" className="bg-[#121215]">FLAC</option>
+                  <option value="opus" className="bg-[#121215]">OPUS</option>
                 </select>
                 {options.audioFormat !== 'wav' && options.audioFormat !== 'flac' && (
                   <>
@@ -281,12 +353,12 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
                       onChange={(e) =>
                         onOptionsChange({ ...options, audioBitrate: e.target.value as AudioBitrate })
                       }
-                      className="bg-transparent font-mono text-[11px] text-[#9AA2B1] focus:outline-none cursor-pointer"
+                      className="bg-transparent font-mono text-[11px] text-[#94918A] focus:outline-none cursor-pointer"
                     >
-                      <option value="320k" className="bg-[#121419]">320k</option>
-                      <option value="256k" className="bg-[#121419]">256k</option>
-                      <option value="192k" className="bg-[#121419]">192k</option>
-                      <option value="128k" className="bg-[#121419]">128k</option>
+                      <option value="320k" className="bg-[#121215]">320k</option>
+                      <option value="256k" className="bg-[#121215]">256k</option>
+                      <option value="192k" className="bg-[#121215]">192k</option>
+                      <option value="128k" className="bg-[#121215]">128k</option>
                     </select>
                   </>
                 )}
@@ -296,33 +368,48 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
             {/* 3-Tier Depth Selector */}
             <div
               title={DEPTH_MODES.find((d) => d.id === options.extractionDepth)?.hint}
-              className="inline-flex items-center gap-1 px-2 h-8 rounded-lg bg-[#090A0D] border border-white/[0.06]"
+              className="inline-flex items-center gap-1 px-2 h-8 rounded-lg bg-[#060607] border border-white/[0.07]"
             >
-              <SlidersHorizontal size={11.5} className="text-[#6A7282] shrink-0" />
+              <SlidersHorizontal size={11.5} className="text-[#6D6A64] shrink-0" />
               <select
                 aria-label="Extraction Depth"
                 value={options.extractionDepth}
                 onChange={(e) =>
                   onOptionsChange({ ...options, extractionDepth: e.target.value as ExtractionDepth })
                 }
-                className="bg-transparent text-[11px] text-[#B0B7C3] focus:outline-none cursor-pointer"
+                className="bg-transparent text-[11px] text-[#A9A69E] focus:outline-none cursor-pointer"
               >
                 {DEPTH_MODES.map((d) => (
-                  <option key={d.id} value={d.id} className="bg-[#121419] text-[#F4F5F7]">
+                  <option key={d.id} value={d.id} className="bg-[#121215] text-[#F2F0EC]">
                     {d.label}
                   </option>
                 ))}
               </select>
             </div>
+
+            {/* Clip Trim Toggle */}
+            <button
+              type="button"
+              onClick={() => setTrimOpen((v) => !v)}
+              title="Trim clip start / end timestamp"
+              className={`h-8 px-2 rounded-lg text-[11px] font-mono flex items-center gap-1 transition-all border ${
+                trimOpen || hasTrimActive
+                  ? 'bg-[#FF541F]/14 border-[#FF541F]/40 text-[#FF8C66]'
+                  : 'bg-[#060607] border-white/[0.07] text-[#7C7973] hover:text-[#F2F0EC]'
+              }`}
+            >
+              <Scissors size={12} />
+              <span className="hidden xl:inline">{hasTrimActive ? 'Trim ON' : 'Trim'}</span>
+            </button>
           </div>
 
-          {/* Primary Action Buttons */}
+          {/* Right Primary Hardware Actuators */}
           <div className="flex items-center gap-1.5 ml-auto shrink-0">
             <button
               type="button"
               disabled={!hasValidUrl || isProbing}
-              onClick={() => onInspect(text)}
-              className="h-8 px-2.5 rounded-lg text-[11.5px] font-medium bg-white/[0.045] hover:bg-white/[0.085] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] text-[#D8DCE3] flex items-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98]"
+              onClick={() => onInspect(value)}
+              className="h-8 px-2.5 rounded-lg text-[11.5px] font-medium milled-key disabled:opacity-35 disabled:pointer-events-none text-[#E2DFD9] flex items-center gap-1.5 whitespace-nowrap transition-all active:scale-[0.98]"
             >
               <MagnifyingGlass size={12.5} weight="regular" />
               <span>Inspect</span>
@@ -331,14 +418,11 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
             <button
               type="button"
               disabled={!hasValidUrl || isProbing}
-              onClick={() => {
-                onGrabNow(text);
-                setText('');
-              }}
-              className="group h-8 pl-3 pr-1.5 rounded-full text-[11.5px] font-semibold bg-[#4B91FF] hover:bg-[#5E9DFF] disabled:opacity-40 disabled:pointer-events-none text-[#06090F] flex items-center gap-1.5 whitespace-nowrap shadow-[inset_0_1px_0_rgba(255,255,255,0.35)] transition-all active:scale-[0.98]"
+              onClick={() => onGrabNow(value)}
+              className="group h-8 pl-3.5 pr-1.5 rounded-full text-[11.5px] font-semibold tracking-[0.02em] bg-[#FF541F] hover:bg-[#FF6838] disabled:opacity-35 disabled:pointer-events-none text-[#0A0807] flex items-center gap-2 whitespace-nowrap shadow-[inset_0_1px_0_rgba(255,255,255,0.35),0_4px_14px_-4px_rgba(255,84,31,0.5)] transition-all active:translate-y-[1px] active:scale-[0.98]"
             >
-              <span>{isProbing ? 'Scanning...' : 'Grab Now'}</span>
-              <span className="w-5 h-5 rounded-full bg-black/15 flex items-center justify-center transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:translate-y-[1px]">
+              <span>{isProbing ? 'Scanning' : 'Capture'}</span>
+              <span className="w-5 h-5 rounded-full bg-black/18 flex items-center justify-center transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] group-hover:translate-y-[1px]">
                 <ArrowDown size={11} weight="bold" />
               </span>
             </button>

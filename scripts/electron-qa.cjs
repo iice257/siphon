@@ -300,8 +300,10 @@ async function captureSurface(name, opts) {
       pickCookiesFile: async () => null,
       openSiteLoginWindow: async () => {},
       clearSiphonSessionCookies: async () => {},
-      openFile: async () => {},
-      revealInFolder: async () => {},
+      openFile: async () => ({ ok: true }),
+      revealInFolder: async () => ({ ok: true }),
+      openDownloadsFolder: async () => {},
+      updateYtDlp: async () => ({ ok: true, version: '2026.12.12' }),
       copyText: async () => {},
       readClipboardText: async () => '',
       dismissClipboardPrompt: async () => {},
@@ -341,11 +343,11 @@ async function captureSurface(name, opts) {
 
   const distHtml = path.resolve(__dirname, '..', 'dist', 'index.html');
   await realWin.loadFile(distHtml, opts.hash ? { hash: opts.hash } : undefined);
-  await new Promise((r) => setTimeout(r, 1100));
+  await new Promise((r) => setTimeout(r, 2400));
 
   if (opts.afterLoadJs) {
     await realWin.webContents.executeJavaScript(opts.afterLoadJs);
-    await new Promise((r) => setTimeout(r, 700));
+    await new Promise((r) => setTimeout(r, 900));
   }
 
   const image = await realWin.webContents.capturePage();
@@ -379,8 +381,8 @@ app.whenReady().then(async () => {
         height: 820,
         snapshot: buildDemoSnapshot('active'),
         afterLoadJs: `
-          const rows = document.querySelectorAll('main .cursor-pointer');
-          if (rows[2]) rows[2].click();
+          const row = document.querySelector('[data-job-row="job_done_2"]');
+          if (row) row.click();
         `,
       }))
     );
@@ -400,8 +402,8 @@ app.whenReady().then(async () => {
 
     errs.push(
       ...(await captureSurface('04-mini-dropbox-expanded', {
-        width: 432,
-        height: 332,
+        width: 436,
+        height: 344,
         transparent: true,
         hash: 'mini',
         snapshot: buildDemoSnapshot('active'),

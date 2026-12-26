@@ -1,11 +1,12 @@
 import React from 'react';
 import {
   ClipboardText,
+  FolderOpen,
   Minus,
   PictureInPicture,
+  PlugsConnected,
   Square,
   X,
-  PlugsConnected,
 } from '@phosphor-icons/react';
 import type { EngineSnapshot } from '@shared/types';
 import { getSiphonClient, isDesktopRuntime } from '@/lib/siphonClient';
@@ -27,6 +28,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   const activeCount = snapshot.jobs.filter((j) =>
     ['queued', 'resolving', 'downloading', 'muxing', 'splitting'].includes(j.status)
   ).length;
+  const isProbing = snapshot.activeProbe?.status === 'probing';
 
   const toggleClipboardWatch = () => {
     client.updateSettings({
@@ -35,64 +37,74 @@ export const TitleBar: React.FC<TitleBarProps> = ({
   };
 
   return (
-    <header className="drag-region h-11 shrink-0 select-none border-b border-white/[0.07] bg-[#0D0F13]/95 px-3.5 flex items-center justify-between">
-      {/* Brand + live mode status */}
+    <header className="drag-region h-11 shrink-0 select-none border-b border-white/[0.08] bg-[#0D0D0F] px-3.5 flex items-center justify-between">
+      {/* Sculpted Editorial Hardware Brand Mark */}
       <div className="flex items-center gap-2.5 min-w-0">
-        <SiphonLogo size={20} className="shrink-0" />
-        <span className="text-[13px] font-semibold tracking-[-0.02em] text-[#F4F5F7]">
+        <SiphonLogo size={21} className="shrink-0" />
+        <span className="font-display text-[14px] font-extrabold tracking-[0.12em] uppercase text-[#F2F0EC]">
           Siphon
         </span>
-        <span className="font-mono text-[10px] tracking-[0.06em] uppercase text-[#666E7E] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06]">
-          v{snapshot.version}
+        <span className="font-mono text-[9.5px] tracking-[0.1em] uppercase text-[#6D6A64] px-1.5 py-0.5 rounded bg-white/[0.03] border border-white/[0.07]">
+          MK·I / {snapshot.version}
         </span>
 
-        {activeCount > 0 && (
-          <div className="ml-2 flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[#4B91FF]/12 border border-[#4B91FF]/25 text-[#85B8FF]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#4B91FF] animate-siphon-pulse" />
-            <span className="font-mono text-[11px] font-medium">
-              {activeCount} active
+        {(activeCount > 0 || isProbing) && (
+          <div className="ml-1.5 flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#FF541F]/14 border border-[#FF541F]/35 text-[#FF8C66]">
+            <span className="w-1.5 h-1.5 rounded-full bg-[#FF541F] animate-siphon-pulse" />
+            <span className="font-mono text-[10.5px] font-medium tracking-[0.04em] uppercase">
+              {isProbing ? snapshot.activeProbe?.activeTierLabel || 'Probing' : `${activeCount} Capturing`}
             </span>
           </div>
         )}
       </div>
 
-      {/* Right quick controls + native window chrome */}
+      {/* Right Hardware Switches + Native Window Controls */}
       <div className="no-drag flex items-center gap-1.5">
         {isDesktop ? (
           <>
             <button
               type="button"
+              onClick={() => client.openDownloadsFolder()}
+              title={`Open Downloads Folder (${snapshot.settings.downloadDir})`}
+              className="h-7 px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] milled-key text-[#9E9B94] hover:text-[#F2F0EC]"
+            >
+              <FolderOpen size={13} weight="regular" />
+              <span className="hidden sm:inline">Vault</span>
+            </button>
+
+            <button
+              type="button"
               onClick={toggleClipboardWatch}
               title={
                 snapshot.settings.clipboardWatcherEnabled
-                  ? 'Clipboard Watcher is active — click to pause'
-                  : 'Enable automatic Clipboard Link Watcher'
+                  ? 'Clipboard Watcher armed — click to disarm'
+                  : 'Arm automatic Clipboard Link Watcher'
               }
-              className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] border ${
+              className={`h-7 px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] border ${
                 snapshot.settings.clipboardWatcherEnabled
-                  ? 'bg-[#4B91FF]/14 border-[#4B91FF]/35 text-[#85B8FF]'
-                  : 'bg-white/[0.025] border-white/[0.07] text-[#8E95A3] hover:text-[#F4F5F7] hover:bg-white/[0.05]'
+                  ? 'bg-[#FF541F]/14 border-[#FF541F]/40 text-[#FF8C66]'
+                  : 'milled-key text-[#9E9B94] hover:text-[#F2F0EC]'
               }`}
             >
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
                   snapshot.settings.clipboardWatcherEnabled
-                    ? 'bg-[#4B91FF] animate-siphon-pulse'
-                    : 'bg-[#525866]'
+                    ? 'bg-[#FF541F] animate-siphon-pulse'
+                    : 'bg-[#52504C]'
                 }`}
               />
               <ClipboardText size={13} weight="regular" />
-              <span>Clipboard</span>
+              <span>Watch</span>
             </button>
 
             <button
               type="button"
               onClick={() => client.toggleMiniDropBox()}
               title="Toggle Always-on-Top Mini Drop-Box"
-              className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] border ${
+              className={`h-7 px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-all active:scale-[0.98] border ${
                 snapshot.activeSurface.miniOpen
-                  ? 'bg-white/[0.10] border-white/[0.16] text-[#F4F5F7]'
-                  : 'bg-white/[0.025] border-white/[0.07] text-[#8E95A3] hover:text-[#F4F5F7] hover:bg-white/[0.05]'
+                  ? 'bg-[#F2F0EC]/12 border-[#F2F0EC]/25 text-[#F2F0EC]'
+                  : 'milled-key text-[#9E9B94] hover:text-[#F2F0EC]'
               }`}
             >
               <PictureInPicture size={13} weight="regular" />
@@ -105,7 +117,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               type="button"
               aria-label="Minimize window"
               onClick={() => client.windowControl('workspace', 'minimize')}
-              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8E95A3] hover:text-[#F4F5F7] hover:bg-white/[0.06] transition-colors"
+              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8B8881] hover:text-[#F2F0EC] hover:bg-white/[0.06] transition-colors"
             >
               <Minus size={13} weight="regular" />
             </button>
@@ -113,7 +125,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               type="button"
               aria-label="Maximize window"
               onClick={() => client.windowControl('workspace', 'maximize')}
-              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8E95A3] hover:text-[#F4F5F7] hover:bg-white/[0.06] transition-colors"
+              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8B8881] hover:text-[#F2F0EC] hover:bg-white/[0.06] transition-colors"
             >
               <Square size={11} weight="regular" />
             </button>
@@ -122,7 +134,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               aria-label={snapshot.settings.minimizeToTray ? 'Hide to Tray' : 'Close Siphon'}
               title={snapshot.settings.minimizeToTray ? 'Hide to System Tray' : 'Quit Siphon'}
               onClick={() => client.windowControl('workspace', 'close')}
-              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8E95A3] hover:text-white hover:bg-[#EF4444]/85 transition-colors"
+              className="w-7 h-7 rounded-md flex items-center justify-center text-[#8B8881] hover:text-white hover:bg-[#F04438]/85 transition-colors"
             >
               <X size={13} weight="regular" />
             </button>
@@ -131,10 +143,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({
           <button
             type="button"
             onClick={onOpenBridgeModal}
-            className={`h-7 px-3 rounded-lg text-[11.5px] font-medium flex items-center gap-1.5 border transition-all active:scale-[0.98] ${
+            className={`h-7 px-3 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition-all active:scale-[0.98] ${
               bridgeConnected
-                ? 'bg-[#22C55E]/12 border-[#22C55E]/30 text-[#4ADE80]'
-                : 'bg-[#4B91FF]/14 border-[#4B91FF]/35 text-[#85B8FF] hover:bg-[#4B91FF]/22'
+                ? 'bg-[#38D399]/12 border-[#38D399]/35 text-[#6EE7B7]'
+                : 'bg-[#FF541F]/16 border-[#FF541F]/40 text-[#FF8C66] hover:bg-[#FF541F]/24'
             }`}
           >
             <PlugsConnected size={13} weight="regular" />

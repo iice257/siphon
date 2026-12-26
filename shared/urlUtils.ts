@@ -452,3 +452,31 @@ export function formatEta(seconds?: number): string {
   const s = Math.ceil(seconds % 60);
   return `${m}m ${String(s).padStart(2, '0')}s`;
 }
+
+/**
+ * Parses flexible clip timestamps ("42", "1:15", "01:02:30") into seconds, or returns null if empty/invalid.
+ */
+export function parseClipTimestamp(raw?: string): number | null {
+  if (!raw) return null;
+  const clean = raw.trim();
+  if (!clean) return null;
+  if (/^\d+(\.\d+)?$/.test(clean)) {
+    const n = Number(clean);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  const parts = clean.split(':');
+  if (parts.length < 2 || parts.length > 3) return null;
+  if (!parts.every((p) => /^\d+(\.\d+)?$/.test(p))) return null;
+  const nums = parts.map(Number);
+  if (parts.length === 2) return nums[0] * 60 + nums[1];
+  return nums[0] * 3600 + nums[1] * 60 + nums[2];
+}
+
+export function formatClipTimestamp(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}

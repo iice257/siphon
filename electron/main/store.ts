@@ -132,6 +132,12 @@ export class EngineStore {
     this.emitNow();
   }
 
+  public async refreshHealth(): Promise<BinaryHealth> {
+    this.health = await checkBinaryHealth(true);
+    this.emitNow();
+    return this.health;
+  }
+
   private loadPersisted(): void {
     try {
       if (!fs.existsSync(this.stateFilePath)) return;

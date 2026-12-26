@@ -15,7 +15,7 @@ import {
   X,
 } from '@phosphor-icons/react';
 import type { DownloadOptions, EngineSnapshot } from '@shared/types';
-import { DEFAULT_PRESETS } from '@shared/urlUtils';
+import { DEFAULT_PRESETS, extractUrlsFromText } from '@shared/urlUtils';
 import { getSiphonClient, isDesktopRuntime, webCompanionClient } from '@/lib/siphonClient';
 import { BridgeModal } from './components/BridgeModal';
 import { CommandIntake } from './components/CommandIntake';
@@ -40,6 +40,7 @@ export const App: React.FC = () => {
 
   const [snapshot, setSnapshot] = useState<EngineSnapshot | null>(null);
   const [navTab, setNavTab] = useState<NavTab>('all');
+  const [intakeText, setIntakeText] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -55,7 +56,7 @@ export const App: React.FC = () => {
   const showToast = (msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2800);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3000);
   };
 
   useEffect(() => {
@@ -87,6 +88,50 @@ export const App: React.FC = () => {
       unsub();
     };
   }, [client]);
+
+  // Global Ctrl+V anywhere in Workspace + Escape to dismiss overlays
+  useEffect(() => {
+    if (isMiniSurface) return;
+
+    const onGlobalPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+      if (isEditable) return;
+
+      const text = e.clipboardData?.getData('text') || '';
+      const urls = extractUrlsFromText(text);
+      if (urls.length === 0) return;
+
+      e.preventDefault();
+      setNavTab('all');
+      setIntakeText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
+      window.setTimeout(() => intakeRef.current?.focus(), 20);
+      showToast(`Pasted ${urls.length} link${urls.length > 1 ? 's' : ''} into intake`);
+    };
+
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (bridgeModalOpen) {
+          setBridgeModalOpen(false);
+        } else if (selectedJobId) {
+          setSelectedJobId(null);
+        } else if (snapshot?.activeProbe && snapshot.activeProbe.status !== 'probing') {
+          client.clearProbe();
+        }
+      }
+    };
+
+    window.addEventListener('paste', onGlobalPaste);
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => {
+      window.removeEventListener('paste', onGlobalPaste);
+      window.removeEventListener('keydown', onGlobalKeyDown);
+    };
+  }, [isMiniSurface, bridgeModalOpen, selectedJobId, snapshot?.activeProbe, client]);
 
   const counts = useMemo(() => {
     const jobs = snapshot?.jobs || [];
@@ -132,15 +177,18 @@ export const App: React.FC = () => {
     return (
       <div
         className={`w-full h-full flex items-center justify-center ${
-          isMiniSurface ? 'bg-transparent' : 'bg-[#0B0C0E] text-[#7A8292]'
+          isMiniSurface ? 'bg-transparent' : 'bg-[#0A0A0B] text-[#7C7973]'
         }`}
       >
-        {!isMiniSurface && <span className="font-mono text-[12px]">Booting Siphon Engine...</span>}
+        {!isMiniSurface && (
+          <span className="font-mono text-[11px] uppercase tracking-[0.14em]">
+            Initializing Siphon Deck...
+          </span>
+        )}
       </div>
     );
   }
 
-  // Always-on-Top Floating Mini Drop-Box Surface
   if (isMiniSurface) {
     return <MiniDropBox snapshot={snapshot} />;
   }
@@ -152,22 +200,41 @@ export const App: React.FC = () => {
 
   const handleInspect = async (input: string) => {
     if (!isQueueTab) setNavTab('all');
-    await client.inspectInput({ input, depth: intakeOptions.extractionDepth });
+    const batch = await client.inspectInput({ input, depth: intakeOptions.extractionDepth });
+    if (batch && batch.items.length > 0) {
+      setIntakeText('');
+    }
   };
 
   const handleGrabNow = async (input: string) => {
     if (!isQueueTab) setNavTab('all');
+    setIntakeText('');
     const res = await client.quickGrab({
       input,
       options: intakeOptions,
       fromSurface: 'workspace',
     });
     if (res.error) {
+      setIntakeText(input);
       showToast(res.error);
     } else if (res.openedPicker) {
-      showToast('Multiple videos detected — select items to download');
+      showToast('Multiple items detected — select tracks to capture');
     } else if (res.queuedCount > 0) {
-      showToast(`Queued ${res.queuedCount} download${res.queuedCount > 1 ? 's' : ''}`);
+      showToast(`Capturing ${res.queuedCount} item${res.queuedCount > 1 ? 's' : ''}`);
+    }
+  };
+
+  const handleOpenFile = async (filePath: string) => {
+    const res = await client.openFile(filePath);
+    if (res && !res.ok && res.error) {
+      showToast(res.error);
+    }
+  };
+
+  const handleRevealFolder = async (filePath: string) => {
+    const res = await client.revealInFolder(filePath);
+    if (res && !res.ok && res.error) {
+      showToast(res.error);
     }
   };
 
@@ -181,7 +248,7 @@ export const App: React.FC = () => {
   ];
 
   return (
-    <div className="h-[100dvh] w-full bg-[#0B0C0E] text-[#F4F5F7] flex flex-col overflow-hidden relative">
+    <div className="h-[100dvh] w-full bg-[#0A0A0B] text-[#F2F0EC] flex flex-col overflow-hidden relative">
       <div className="siphon-grain" aria-hidden="true" />
 
       <TitleBar
@@ -190,8 +257,8 @@ export const App: React.FC = () => {
         onOpenBridgeModal={() => setBridgeModalOpen(true)}
       />
 
-      {/* Mobile Horizontal Navigation Strip (Vercel / Narrow Viewports) */}
-      <div className="md:hidden border-b border-white/[0.07] bg-[#0D0F13] px-3 py-1.5 flex items-center gap-1 overflow-x-auto shrink-0">
+      {/* Mobile Horizontal Navigation Strip */}
+      <div className="md:hidden border-b border-white/[0.08] bg-[#0D0D0F] px-3 py-1.5 flex items-center gap-1 overflow-x-auto shrink-0">
         {navItems.map((item) => {
           const active = navTab === item.id;
           return (
@@ -201,8 +268,8 @@ export const App: React.FC = () => {
               onClick={() => setNavTab(item.id)}
               className={`h-7 px-2.5 rounded-md text-[11.5px] font-medium whitespace-nowrap flex items-center gap-1.5 shrink-0 ${
                 active
-                  ? 'bg-white/[0.1] text-[#F4F5F7]'
-                  : 'text-[#848C9C] hover:text-[#D8DCE3]'
+                  ? 'bg-white/[0.11] text-[#F2F0EC]'
+                  : 'text-[#8B8881] hover:text-[#E2DFD9]'
               }`}
             >
               {item.icon}
@@ -213,61 +280,65 @@ export const App: React.FC = () => {
       </div>
 
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Navigation Rail */}
-        <aside className="hidden md:flex w-[218px] shrink-0 border-r border-white/[0.07] bg-[#0D0F13] flex-col justify-between py-3 px-2.5 select-none">
-          <nav className="space-y-0.5">
-            {navItems.map((item) => {
-              const active = navTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setNavTab(item.id)}
-                  className={`relative w-full h-8.5 px-2.5 rounded-lg text-[12.5px] font-medium flex items-center justify-between gap-2 transition-colors ${
-                    active
-                      ? 'text-[#F4F5F7]'
-                      : 'text-[#848C9C] hover:text-[#D8DCE3] hover:bg-white/[0.03]'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="sidebar-active-pill"
-                      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-                      className="absolute inset-0 rounded-lg bg-white/[0.075] border border-white/[0.08]"
-                    />
-                  )}
-                  <span className="relative z-10 flex items-center gap-2.5">
-                    <span className={active ? 'text-[#85B8FF]' : 'text-[#6A7282]'}>{item.icon}</span>
-                    <span>{item.label}</span>
-                  </span>
-                  {item.badge !== undefined && item.badge > 0 && (
-                    <span
-                      className={`relative z-10 font-mono text-[10.5px] px-1.5 py-px rounded ${
-                        item.id === 'active'
-                          ? 'bg-[#4B91FF]/20 text-[#85B8FF]'
-                          : 'text-[#6A7282]'
-                      }`}
-                    >
-                      {item.badge}
+        {/* Left Anodized Hardware Navigation Rail */}
+        <aside className="hidden md:flex w-[220px] shrink-0 border-r border-white/[0.08] bg-[#0D0D0F] flex-col justify-between py-3 px-2.5 select-none">
+          <div className="space-y-4">
+            <div className="px-2.5 pt-0.5 font-mono text-[9.5px] uppercase tracking-[0.14em] text-[#5B5954]">
+              Deck Channels
+            </div>
+            <nav className="space-y-0.5">
+              {navItems.map((item) => {
+                const active = navTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setNavTab(item.id)}
+                    className={`relative w-full h-8.5 px-2.5 rounded-lg text-[12.5px] font-medium flex items-center justify-between gap-2 transition-colors ${
+                      active
+                        ? 'text-[#F2F0EC]'
+                        : 'text-[#8B8881] hover:text-[#E2DFD9] hover:bg-white/[0.03]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="sidebar-active-pill"
+                        transition={{ type: 'spring', stiffness: 460, damping: 36 }}
+                        className="absolute inset-0 rounded-lg bg-[#18181B] border border-white/[0.09] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
+                      />
+                    )}
+                    <span className="relative z-10 flex items-center gap-2.5">
+                      <span className={active ? 'text-[#FF6D3E]' : 'text-[#6D6A64]'}>{item.icon}</span>
+                      <span>{item.label}</span>
                     </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+                    {item.badge !== undefined && item.badge > 0 && (
+                      <span
+                        className={`relative z-10 font-mono text-[10px] px-1.5 py-px rounded ${
+                          item.id === 'active'
+                            ? 'bg-[#FF541F]/20 text-[#FF8C66]'
+                            : 'text-[#6D6A64]'
+                        }`}
+                      >
+                        {item.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
 
-          {/* Bottom Engine & Quick-Mode Status Rail */}
-          <div className="space-y-2.5 pt-3 border-t border-white/[0.06]">
-            {/* Active Preset Indicator */}
+          {/* Bottom Deck Telemetry Module */}
+          <div className="space-y-2.5 pt-3 border-t border-white/[0.07]">
             <button
               type="button"
               onClick={() => setNavTab('presets')}
-              className="w-full px-2.5 py-2 rounded-lg bg-white/[0.025] hover:bg-white/[0.05] border border-white/[0.06] text-left transition-colors"
+              className="w-full px-2.5 py-2 rounded-lg hardware-well hover:border-white/[0.14] text-left transition-colors"
             >
-              <div className="text-[10px] font-mono uppercase tracking-[0.08em] text-[#666E7E]">
-                Quick-Grab Preset
+              <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#6D6A64]">
+                Armed Profile
               </div>
-              <div className="mt-0.5 text-[12px] font-medium text-[#E4E7EC] truncate">
+              <div className="mt-0.5 text-[12px] font-medium text-[#F2F0EC] truncate">
                 {activePreset?.name}
               </div>
             </button>
@@ -276,30 +347,33 @@ export const App: React.FC = () => {
               <button
                 type="button"
                 onClick={() => client.toggleMiniDropBox()}
-                className="w-full h-8 px-2.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.07] text-[11.5px] text-[#B8BFCC] hover:text-white flex items-center justify-between transition-colors"
+                className="w-full h-8 px-2.5 rounded-lg milled-key text-[11.5px] text-[#C5C2BA] hover:text-[#F2F0EC] flex items-center justify-between transition-colors"
               >
                 <span className="flex items-center gap-2">
-                  <PictureInPicture size={14} className="text-[#85B8FF]" />
+                  <PictureInPicture size={14} className="text-[#FF7447]" />
                   <span>Mini Drop-Box</span>
                 </span>
-                <span className="font-mono text-[10px] text-[#6E7686]">
+                <span
+                  className={`font-mono text-[9.5px] ${
+                    snapshot.activeSurface.miniOpen ? 'text-[#38D399]' : 'text-[#6D6A64]'
+                  }`}
+                >
                   {snapshot.activeSurface.miniOpen ? 'ON' : 'OFF'}
                 </span>
               </button>
             )}
 
-            {/* Compact Engine Readiness Strip */}
-            <div className="px-2 py-1 flex items-center justify-between gap-2 text-[10px] font-mono text-[#646C7C] whitespace-nowrap">
+            <div className="px-2 py-1 flex items-center justify-between gap-2 text-[10px] font-mono text-[#6D6A64] whitespace-nowrap">
               <span className="flex items-center gap-1.5 min-w-0 truncate">
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     snapshot.health.ytDlp.available && snapshot.health.ffmpeg.available
-                      ? 'bg-[#22C55E]'
+                      ? 'bg-[#38D399]'
                       : isDesktop
-                        ? 'bg-[#F59E0B]'
+                        ? 'bg-[#F5A524]'
                         : bridgeConnected
-                          ? 'bg-[#22C55E]'
-                          : 'bg-[#4B91FF]'
+                          ? 'bg-[#38D399]'
+                          : 'bg-[#FF541F]'
                   }`}
                 />
                 <span className="truncate">
@@ -312,28 +386,28 @@ export const App: React.FC = () => {
                       : 'Web Mode'}
                 </span>
               </span>
-              <span className="shrink-0 text-[#7A8292]">{snapshot.settings.globalHotkey || 'No key'}</span>
+              <span className="shrink-0 text-[#8B8881]">{snapshot.settings.globalHotkey || 'No key'}</span>
             </div>
           </div>
         </aside>
 
-        {/* Main Workspace Surface */}
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#0B0C0E]">
-          {/* Non-intrusive Clipboard Watcher Detection Bar */}
+        {/* Main Workspace Deck */}
+        <main className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#0A0A0B]">
+          {/* Clipboard Watcher Live Banner */}
           <AnimatePresence>
             {snapshot.clipboardPrompt && (
               <motion.div
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: 'auto' }}
                 exit={{ opacity: 0, height: 0 }}
-                className="border-b border-[#4B91FF]/25 bg-[#4B91FF]/[0.08] px-5 py-2 flex items-center justify-between gap-3 shrink-0"
+                className="border-b border-[#FF541F]/30 bg-[#FF541F]/[0.09] px-5 py-2 flex items-center justify-between gap-3 shrink-0"
               >
                 <div className="flex items-center gap-2.5 min-w-0 text-[12px]">
-                  <ClipboardText size={15} className="text-[#85B8FF] shrink-0" />
-                  <span className="font-medium text-[#E4E7EC] shrink-0">
-                    {snapshot.clipboardPrompt.platform} link copied
+                  <ClipboardText size={15} className="text-[#FF8C66] shrink-0" />
+                  <span className="font-medium text-[#F2F0EC] shrink-0">
+                    {snapshot.clipboardPrompt.platform} link detected
                   </span>
-                  <span className="font-mono text-[11px] text-[#8FA2C4] truncate">
+                  <span className="font-mono text-[11px] text-[#C5A499] truncate">
                     {snapshot.clipboardPrompt.url}
                   </span>
                 </div>
@@ -341,21 +415,21 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => client.acceptClipboardPrompt('inspect')}
-                    className="h-6.5 px-2.5 rounded-md bg-white/[0.06] hover:bg-white/[0.11] text-[11px] text-[#E4E7EC]"
+                    className="h-6.5 px-2.5 rounded-md milled-key text-[11px] text-[#F2F0EC]"
                   >
                     Inspect
                   </button>
                   <button
                     type="button"
                     onClick={() => client.acceptClipboardPrompt('grab')}
-                    className="h-6.5 px-2.5 rounded-md bg-[#4B91FF] hover:bg-[#5E9DFF] text-[11px] font-semibold text-[#06090F]"
+                    className="h-6.5 px-2.5 rounded-md bg-[#FF541F] hover:bg-[#FF6838] text-[11px] font-semibold text-[#0A0807]"
                   >
-                    Grab Now
+                    Capture
                   </button>
                   <button
                     type="button"
                     onClick={() => client.dismissClipboardPrompt()}
-                    className="w-6 h-6 rounded-md hover:bg-white/[0.08] text-[#8E95A3] flex items-center justify-center"
+                    className="w-6 h-6 rounded-md hover:bg-white/[0.08] text-[#94918A] flex items-center justify-center"
                   >
                     <X size={12} />
                   </button>
@@ -376,14 +450,14 @@ export const App: React.FC = () => {
                   downloadSubtitles: preset.options.downloadSubtitles,
                   extractionDepth: preset.options.extractionDepth,
                 });
-                showToast(`Active preset: ${preset.name}`);
+                showToast(`Armed preset: ${preset.name}`);
               }}
               onSavePresets={(presets, activePresetId) => {
                 client.updateSettings({
                   presets,
                   ...(activePresetId ? { activePresetId } : {}),
                 });
-                showToast('Presets updated');
+                showToast('Presets saved');
               }}
             />
           ) : navTab === 'settings' ? (
@@ -394,9 +468,11 @@ export const App: React.FC = () => {
             />
           ) : (
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-              {/* Top Command Intake & Staging Area */}
+              {/* Top Intake Well & Staging Drawer */}
               <div className="px-6 pt-5 pb-4 space-y-3.5 shrink-0">
                 <CommandIntake
+                  value={intakeText}
+                  onValueChange={setIntakeText}
                   options={intakeOptions}
                   onOptionsChange={setIntakeOptions}
                   isProbing={snapshot.activeProbe?.status === 'probing'}
@@ -417,27 +493,27 @@ export const App: React.FC = () => {
                       onClear={() => client.clearProbe()}
                       onEnqueue={(items) => {
                         client.enqueueItems(items);
-                        showToast(`Queued ${items.length} transfer${items.length > 1 ? 's' : ''}`);
+                        showToast(`Queued ${items.length} capture${items.length > 1 ? 's' : ''}`);
                       }}
                     />
                   )}
                 </AnimatePresence>
               </div>
 
-              {/* Queue Header Bar */}
+              {/* Queue Control Strip */}
               <div className="px-6 pb-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-2.5">
-                  <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[#7C8494]">
+                  <h2 className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em] text-[#8B8881]">
                     {navTab === 'all'
                       ? 'Transfer Queue'
                       : navTab === 'active'
-                        ? 'Active Transfers'
+                        ? 'Active Captures'
                         : navTab === 'completed'
                           ? 'Completed Media'
-                          : 'Audio & Separate Tracks'}
+                          : 'Audio & Split Tracks'}
                   </h2>
-                  <span className="font-mono text-[11px] text-[#5B6270]">
-                    {filteredJobs.length}
+                  <span className="font-mono text-[10.5px] px-1.5 py-px rounded bg-white/[0.04] text-[#6D6A64]">
+                    {String(filteredJobs.length).padStart(2, '0')}
                   </span>
                 </div>
 
@@ -445,14 +521,14 @@ export const App: React.FC = () => {
                   <div className="relative">
                     <MagnifyingGlass
                       size={12}
-                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#646C7C]"
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#6D6A64]"
                     />
                     <input
                       type="text"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Filter queue..."
-                      className="h-7 w-44 pl-7 pr-2.5 rounded-lg bg-[#0F1116] border border-white/[0.07] text-[11.5px] text-[#E4E7EC] placeholder:text-[#5B6270] focus:outline-none focus:border-[#4B91FF]/50"
+                      placeholder="Filter transfers..."
+                      className="h-7 w-44 pl-7 pr-2.5 rounded-lg hardware-well text-[11.5px] text-[#F2F0EC] placeholder:text-[#5B5954] focus:outline-none focus:border-[#FF541F]/50"
                     />
                   </div>
 
@@ -460,10 +536,10 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => client.cancelAllActive()}
-                      className="h-7 px-2.5 rounded-lg bg-[#EF4444]/10 hover:bg-[#EF4444]/18 border border-[#EF4444]/25 text-[11px] text-[#FCA5A5] inline-flex items-center gap-1"
+                      className="h-7 px-2.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/18 border border-[#F04438]/30 text-[11px] text-[#FCA5A5] inline-flex items-center gap-1"
                     >
                       <StopCircle size={12} />
-                      <span>Cancel Active</span>
+                      <span>Abort Active</span>
                     </button>
                   )}
 
@@ -471,16 +547,16 @@ export const App: React.FC = () => {
                     <button
                       type="button"
                       onClick={() => client.clearFinishedJobs()}
-                      className="h-7 px-2.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.07] text-[11px] text-[#9AA2B1] inline-flex items-center gap-1"
+                      className="h-7 px-2.5 rounded-lg milled-key text-[11px] text-[#A9A69E] hover:text-[#F2F0EC] inline-flex items-center gap-1"
                     >
                       <Trash size={12} />
-                      <span>Clear Finished</span>
+                      <span>Clear Done</span>
                     </button>
                   )}
                 </div>
               </div>
 
-              {/* Scrollable Queue Rows */}
+              {/* Scrollable Transfer Feed */}
               <div className="flex-1 min-h-0 overflow-y-auto px-2">
                 <QueueList
                   jobs={filteredJobs}
@@ -492,21 +568,21 @@ export const App: React.FC = () => {
                     if (selectedJobId === id) setSelectedJobId(null);
                     client.removeJob(id);
                   }}
-                  onOpenFile={(p) => client.openFile(p)}
-                  onRevealFolder={(p) => client.revealInFolder(p)}
+                  onOpenFile={handleOpenFile}
+                  onRevealFolder={handleRevealFolder}
                   onCopyUrl={(url) => {
                     client.copyText(url);
-                    showToast('Source share link copied');
+                    showToast('Source link copied');
                   }}
                   emptyTitle={
                     navTab === 'active'
-                      ? 'No active transfers'
-                      : 'Paste any video, music track, social post, or webpage above'
+                      ? 'Deck idle — no active captures'
+                      : 'Drop a link, press Ctrl+V, or hit Alt+Shift+S'
                   }
                   emptySubtitle={
                     navTab === 'active'
-                      ? 'Queued downloads, FFmpeg muxing, and separate video+audio splits appear here live.'
-                      : 'Supports X, TikTok, YouTube, YouTube Music, Spotify tracks & playlists, SoundCloud, direct .mp4/.mp3/.m3u8 streams, 1-hop linked videos, and JS-rendered players.'
+                      ? 'Queued downloads, FFmpeg muxing, clip trims, and separate video+audio splits appear here live.'
+                      : 'Captures X, TikTok, YouTube, YouTube Music, Spotify tracks & playlists, SoundCloud, direct .mp4/.mp3/.m3u8 streams, 1-hop linked videos, and JS players.'
                   }
                 />
               </div>
@@ -514,14 +590,14 @@ export const App: React.FC = () => {
           )}
         </main>
 
-        {/* Contextual Right Job Inspector */}
+        {/* Contextual Signal Inspector */}
         <AnimatePresence>
           {selectedJob && isQueueTab && (
             <JobInspector
               job={selectedJob}
               onClose={() => setSelectedJobId(null)}
-              onOpenFile={(p) => client.openFile(p)}
-              onRevealFolder={(p) => client.revealInFolder(p)}
+              onOpenFile={handleOpenFile}
+              onRevealFolder={handleRevealFolder}
               onCopyText={(t) => {
                 client.copyText(t);
                 showToast('Copied to clipboard');
@@ -529,14 +605,14 @@ export const App: React.FC = () => {
               onOpenUrl={(u) => client.openExternalUrl(u)}
               onReDownload={(id, override) => {
                 client.retryJob(id, override);
-                showToast('Queued re-siphon with new format');
+                showToast('Queued re-capture with new format');
               }}
             />
           )}
         </AnimatePresence>
       </div>
 
-      {/* Subtle Floating Toast Notification */}
+      {/* Hardware Toast Notification */}
       <AnimatePresence>
         {toastMsg && (
           <motion.div
@@ -544,9 +620,9 @@ export const App: React.FC = () => {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.96 }}
             transition={{ duration: 0.2 }}
-            className="fixed bottom-4 right-5 z-50 px-3.5 py-2 rounded-xl bg-[#151820]/95 border border-white/[0.11] shadow-[0_12px_32px_-8px_rgba(0,0,0,0.8)] text-[12px] text-[#F4F5F7] flex items-center gap-2"
+            className="fixed bottom-4 right-5 z-50 px-3.5 py-2 rounded-xl bg-[#151518]/96 border border-white/[0.12] shadow-[0_14px_34px_-8px_rgba(0,0,0,0.9)] text-[12px] text-[#F2F0EC] flex items-center gap-2"
           >
-            <span className="w-1.5 h-1.5 rounded-full bg-[#4B91FF]" />
+            <span className="w-1.5 h-1.5 rounded-full bg-[#FF541F]" />
             <span>{toastMsg}</span>
           </motion.div>
         )}
@@ -559,7 +635,7 @@ export const App: React.FC = () => {
             onClose={() => setBridgeModalOpen(false)}
             onConnectionChange={(ok) => {
               setBridgeConnected(ok);
-              if (ok) showToast('Connected to Siphon Desktop Bridge');
+              if (ok) showToast('Paired with Siphon Desktop Bridge');
             }}
           />
         )}

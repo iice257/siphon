@@ -9,6 +9,7 @@ import {
   GitFork,
   MusicNotes,
   Play,
+  Scissors,
   SpeakerHigh,
   StopCircle,
   Trash,
@@ -64,25 +65,25 @@ export const QueueList: React.FC<QueueListProps> = ({
   if (jobs.length === 0) {
     return (
       <div className="flex-1 flex flex-col items-center justify-center py-20 px-6 text-center select-none">
-        <div className="w-12 h-12 rounded-2xl bg-white/[0.03] border border-white/[0.07] flex items-center justify-center text-[#5B6270] mb-4">
-          <FilmSlate size={24} weight="light" />
+        <div className="w-12 h-12 rounded-xl bg-[#101012] border border-white/[0.08] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] flex items-center justify-center text-[#FF541F]/80 mb-5">
+          <FilmSlate size={22} weight="light" />
         </div>
-        <h3 className="text-[14px] font-medium text-[#D8DCE3] tracking-[-0.01em]">
+        <h3 className="font-display text-[17px] font-bold tracking-[-0.02em] text-[#F2F0EC]">
           {emptyTitle}
         </h3>
-        <p className="mt-1.5 text-[12.5px] text-[#6E7686] max-w-[42ch] leading-relaxed">
+        <p className="mt-2 text-[12.5px] text-[#7C7973] max-w-[46ch] leading-relaxed">
           {emptySubtitle}
         </p>
 
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-2 text-[11px] text-[#7A8292]">
-          <span className="px-2.5 py-1 rounded-md bg-white/[0.025] border border-white/[0.06] font-mono">
-            Ctrl+K · Focus Intake
+        <div className="mt-7 flex flex-wrap items-center justify-center gap-2 text-[10.5px] font-mono text-[#8B8881]">
+          <span className="px-2.5 py-1 rounded bg-[#101012] border border-white/[0.07]">
+            CTRL+V · INSTANT PASTE
           </span>
-          <span className="px-2.5 py-1 rounded-md bg-white/[0.025] border border-white/[0.06] font-mono">
-            Alt+Shift+S · Global Quick-Grab
+          <span className="px-2.5 py-1 rounded bg-[#101012] border border-white/[0.07]">
+            ALT+SHIFT+S · GLOBAL GRAB
           </span>
-          <span className="px-2.5 py-1 rounded-md bg-white/[0.025] border border-white/[0.06] font-mono">
-            Drop URLs Anywhere
+          <span className="px-2.5 py-1 rounded bg-[#101012] border border-white/[0.07]">
+            DROP LINKS ANYWHERE
           </span>
         </div>
       </div>
@@ -90,17 +91,21 @@ export const QueueList: React.FC<QueueListProps> = ({
   }
 
   return (
-    <div className="divide-y divide-white/[0.06] border-t border-white/[0.06]">
+    <div className="divide-y divide-white/[0.06] border-t border-white/[0.07]">
       <AnimatePresence initial={false}>
-        {jobs.map((job) => {
+        {jobs.map((job, idx) => {
           const isActive = ACTIVE_STATUSES.has(job.status);
           const isSelected = selectedJobId === job.id;
           const isSplit = job.options.outputMode === 'separate';
           const isAudio = job.options.outputMode === 'audio-only';
+          const hasTrim = Boolean(job.options.clipStart?.trim() || job.options.clipEnd?.trim());
+          const hasSeparateAudioFile =
+            isSplit && Boolean(job.audioFilePath && job.audioFilePath !== job.primaryFilePath);
 
           return (
             <motion.div
               key={job.id}
+              data-job-row={job.id}
               layout="position"
               initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
@@ -108,86 +113,102 @@ export const QueueList: React.FC<QueueListProps> = ({
               transition={{ duration: 0.2, ease: [0.32, 0.72, 0, 1] }}
               onClick={() => onSelectJob(job.id)}
               className={`group relative px-4 py-3 flex items-center gap-3.5 cursor-pointer transition-colors ${
-                isSelected
-                  ? 'bg-[#4B91FF]/[0.07]'
-                  : 'hover:bg-white/[0.022]'
+                isSelected ? 'bg-[#FF541F]/[0.06]' : 'hover:bg-white/[0.022]'
               }`}
             >
-              {/* Active selection left hairline */}
+              {/* Active selection hardware notch */}
               {isSelected && (
-                <span className="absolute left-0 top-2 bottom-2 w-[2px] rounded-r bg-[#4B91FF]" />
+                <span className="absolute left-0 top-2 bottom-2 w-[2.5px] rounded-r bg-[#FF541F]" />
               )}
 
+              {/* Precision Index */}
+              <span className="font-mono text-[10px] text-[#4E4C48] w-4 shrink-0 hidden sm:inline select-none">
+                {String(idx + 1).padStart(2, '0')}
+              </span>
+
               {/* Thumbnail */}
-              <div className="w-[78px] h-[44px] rounded-lg overflow-hidden bg-[#0E1015] border border-white/[0.07] shrink-0 relative flex items-center justify-center">
+              <div className="w-[78px] h-[44px] rounded-lg overflow-hidden bg-[#060607] border border-white/[0.08] shrink-0 relative flex items-center justify-center">
                 {job.thumbnail ? (
-                  <img src={job.thumbnail} alt="" className="w-full h-full object-cover" loading="lazy" />
+                  <img
+                    src={job.thumbnail}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover"
+                    loading="lazy"
+                  />
                 ) : isAudio ? (
-                  <MusicNotes size={18} className="text-[#4B91FF]/80" />
+                  <MusicNotes size={18} className="text-[#FF7447]/85" />
                 ) : (
-                  <FilmSlate size={18} className="text-[#4F5666]" />
+                  <FilmSlate size={18} className="text-[#4E4C48]" />
                 )}
                 {job.duration !== undefined && job.duration > 0 && (
-                  <span className="absolute bottom-1 right-1 px-1 py-px rounded bg-black/80 font-mono text-[9.5px] text-white">
+                  <span className="absolute bottom-1 right-1 px-1 py-px rounded bg-black/85 font-mono text-[9px] text-[#F2F0EC]">
                     {formatDuration(job.duration)}
                   </span>
                 )}
               </div>
 
-              {/* Primary Title + Phase + Progress */}
+              {/* Primary Title + Phase + Segmented Hardware Meter */}
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-[13px] font-medium text-[#F4F5F7] truncate">
+                  <span className="text-[13px] font-medium text-[#F2F0EC] truncate">
                     {job.title}
                   </span>
-                  <span className="shrink-0 font-mono text-[10px] px-1.5 py-0.5 rounded bg-white/[0.045] border border-white/[0.07] text-[#A2AAB8] inline-flex items-center gap-1">
-                    {isSplit && <GitFork size={10} className="text-[#85B8FF]" />}
-                    {isAudio && <SpeakerHigh size={10} className="text-[#85B8FF]" />}
+                  <span className="shrink-0 font-mono text-[9.5px] tracking-[0.03em] px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08] text-[#A9A69E] inline-flex items-center gap-1">
+                    {isSplit && <GitFork size={10} className="text-[#FF7447]" />}
+                    {isAudio && <SpeakerHigh size={10} className="text-[#FF7447]" />}
                     {outputModeTag(job)}
                   </span>
+                  {hasTrim && (
+                    <span className="shrink-0 font-mono text-[9.5px] px-1.5 py-0.5 rounded bg-[#FF541F]/12 border border-[#FF541F]/30 text-[#FF8C66] inline-flex items-center gap-0.5">
+                      <Scissors size={9.5} />
+                      <span>TRIM</span>
+                    </span>
+                  )}
                 </div>
 
-                {/* Subtitle / Status Row */}
-                <div className="mt-1 flex items-center gap-2 text-[11.5px] text-[#7A8292]">
-                  <span className="text-[#9CA4B3]">{job.platform}</span>
+                {/* Status Row */}
+                <div className="mt-1 flex items-center gap-2 text-[11.5px] text-[#7C7973]">
+                  <span className="text-[#A9A69E]">{job.platform}</span>
                   <span>·</span>
 
                   {job.status === 'completed' && (
-                    <span className="inline-flex items-center gap-1 text-[#4ADE80]">
+                    <span className="inline-flex items-center gap-1 text-[#38D399]">
                       <CheckCircle size={13} weight="fill" />
                       <span>{job.phaseLabel}</span>
                     </span>
                   )}
 
                   {job.status === 'failed' && (
-                    <span className="inline-flex items-center gap-1 text-[#F87171] truncate">
+                    <span className="inline-flex items-center gap-1 text-[#F04438] truncate">
                       <WarningCircle size={13} weight="fill" />
                       <span className="truncate">{job.error || 'Failed'}</span>
                     </span>
                   )}
 
                   {job.status === 'canceled' && (
-                    <span className="inline-flex items-center gap-1 text-[#8E95A3]">
+                    <span className="inline-flex items-center gap-1 text-[#8B8881]">
                       <XCircle size={13} />
                       <span>{job.phaseLabel}</span>
                     </span>
                   )}
 
                   {isActive && (
-                    <span className="inline-flex items-center gap-1.5 text-[#85B8FF]">
-                      <span className="w-1.5 h-1.5 rounded-full bg-[#4B91FF] animate-siphon-pulse" />
+                    <span className="inline-flex items-center gap-1.5 text-[#FF8C66]">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#FF541F] animate-siphon-pulse" />
                       <span>{job.phaseLabel}</span>
                     </span>
                   )}
                 </div>
 
-                {/* Hardware-accelerated progress rail */}
+                {/* Segmented LED Hardware Progress Meter */}
                 {isActive && (
-                  <div className="mt-2 h-[3px] w-full rounded-full bg-white/[0.06] overflow-hidden">
+                  <div className="mt-2 h-[4px] w-full rounded-[2px] bg-[#18181C] overflow-hidden relative">
                     <div
-                      className="h-full w-full origin-left bg-[#4B91FF] transition-transform duration-200 ease-out"
+                      className="h-full w-full origin-left bg-[#FF541F] transition-transform duration-200 ease-out"
                       style={{ transform: `scaleX(${Math.max(0.02, Math.min(1, job.progress / 100))})` }}
                     />
+                    <div className="absolute inset-0 led-track pointer-events-none" />
                   </div>
                 )}
               </div>
@@ -196,42 +217,58 @@ export const QueueList: React.FC<QueueListProps> = ({
               <div className="shrink-0 text-right font-mono text-[11px] min-w-[116px] hidden sm:block">
                 {isActive ? (
                   <>
-                    <div className="text-[#E4E7EC] font-medium">{job.progress.toFixed(1)}%</div>
-                    <div className="text-[#6E7686] text-[10.5px]">
+                    <div className="text-[#F2F0EC] font-medium">{job.progress.toFixed(1)}%</div>
+                    <div className="text-[#7C7973] text-[10px]">
                       {job.speedBytesPerSec ? formatSpeed(job.speedBytesPerSec) : 'connecting'}
                       {job.etaSeconds !== undefined ? ` · ${formatEta(job.etaSeconds)}` : ''}
                     </div>
                   </>
                 ) : (
                   <>
-                    <div className="text-[#9AA2B1]">
-                      {job.totalBytes ? formatBytes(job.totalBytes) : job.outputPaths.length > 1 ? `${job.outputPaths.length} files` : '—'}
+                    <div className="text-[#A9A69E]">
+                      {job.totalBytes
+                        ? formatBytes(job.totalBytes)
+                        : job.outputPaths.length > 1
+                          ? `${job.outputPaths.length} files`
+                          : '—'}
                     </div>
-                    <div className="text-[#5C6473] text-[10px] uppercase">{job.tier.replace('tier', 'T')}</div>
+                    <div className="text-[#5E5C57] text-[9.5px] uppercase tracking-[0.06em]">
+                      {job.tier.replace('tier', 'T')}
+                    </div>
                   </>
                 )}
               </div>
 
-              {/* Hover-Revealed Quick Actions */}
+              {/* Tactile Quick Actions */}
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="shrink-0 flex items-center gap-1 opacity-70 group-hover:opacity-100 transition-opacity"
+                className="shrink-0 flex items-center gap-1 opacity-75 group-hover:opacity-100 transition-opacity"
               >
                 {job.status === 'completed' && job.primaryFilePath && (
                   <>
                     <button
                       type="button"
-                      title="Play / Open File"
+                      title={hasSeparateAudioFile ? 'Play Video Track' : 'Play / Open File'}
                       onClick={() => onOpenFile(job.primaryFilePath!)}
-                      className="w-7 h-7 rounded-md bg-white/[0.04] hover:bg-[#4B91FF] text-[#D4D8E0] hover:text-[#06090F] flex items-center justify-center transition-colors"
+                      className="w-7 h-7 rounded-md milled-key hover:!bg-[#FF541F] hover:!border-[#FF541F] text-[#E2DFD9] hover:text-[#0A0807] flex items-center justify-center transition-colors"
                     >
                       <Play size={12} weight="fill" />
                     </button>
+                    {hasSeparateAudioFile && (
+                      <button
+                        type="button"
+                        title="Play Separate Audio Track"
+                        onClick={() => onOpenFile(job.audioFilePath!)}
+                        className="w-7 h-7 rounded-md milled-key hover:!bg-[#38D399] hover:!border-[#38D399] text-[#FF8C66] hover:text-[#0A0807] flex items-center justify-center transition-colors"
+                      >
+                        <MusicNotes size={13} weight="fill" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       title="Reveal in Windows Explorer"
                       onClick={() => onRevealFolder(job.primaryFilePath!)}
-                      className="w-7 h-7 rounded-md hover:bg-white/[0.07] text-[#8E95A3] hover:text-[#F4F5F7] flex items-center justify-center transition-colors"
+                      className="w-7 h-7 rounded-md hover:bg-white/[0.07] text-[#94918A] hover:text-[#F2F0EC] flex items-center justify-center transition-colors"
                     >
                       <FolderOpen size={14} />
                     </button>
@@ -243,7 +280,7 @@ export const QueueList: React.FC<QueueListProps> = ({
                     type="button"
                     title="Cancel Download & Clean Temp Files"
                     onClick={() => onCancel(job.id)}
-                    className="w-7 h-7 rounded-md hover:bg-[#EF4444]/18 text-[#8E95A3] hover:text-[#FCA5A5] flex items-center justify-center transition-colors"
+                    className="w-7 h-7 rounded-md hover:bg-[#F04438]/18 text-[#94918A] hover:text-[#FCA5A5] flex items-center justify-center transition-colors"
                   >
                     <StopCircle size={15} />
                   </button>
@@ -252,9 +289,9 @@ export const QueueList: React.FC<QueueListProps> = ({
                 {(job.status === 'failed' || job.status === 'canceled') && (
                   <button
                     type="button"
-                    title="Retry Download"
+                    title="Retry Capture"
                     onClick={() => onRetry(job.id)}
-                    className="w-7 h-7 rounded-md hover:bg-[#4B91FF]/18 text-[#8E95A3] hover:text-[#85B8FF] flex items-center justify-center transition-colors"
+                    className="w-7 h-7 rounded-md hover:bg-[#FF541F]/18 text-[#94918A] hover:text-[#FF8C66] flex items-center justify-center transition-colors"
                   >
                     <ArrowClockwise size={14} />
                   </button>
@@ -262,9 +299,9 @@ export const QueueList: React.FC<QueueListProps> = ({
 
                 <button
                   type="button"
-                  title="Copy Source Share Link"
+                  title="Copy Source Link"
                   onClick={() => onCopyUrl(job.sourceUrl)}
-                  className="w-7 h-7 rounded-md hover:bg-white/[0.07] text-[#7A8292] hover:text-[#F4F5F7] flex items-center justify-center transition-colors"
+                  className="w-7 h-7 rounded-md hover:bg-white/[0.07] text-[#7C7973] hover:text-[#F2F0EC] flex items-center justify-center transition-colors"
                 >
                   <Copy size={13} />
                 </button>
@@ -272,9 +309,9 @@ export const QueueList: React.FC<QueueListProps> = ({
                 {!isActive && (
                   <button
                     type="button"
-                    title="Remove from History"
+                    title="Remove from Queue"
                     onClick={() => onRemove(job.id)}
-                    className="w-7 h-7 rounded-md hover:bg-[#EF4444]/16 text-[#68707F] hover:text-[#FCA5A5] flex items-center justify-center transition-colors"
+                    className="w-7 h-7 rounded-md hover:bg-[#F04438]/16 text-[#68655F] hover:text-[#FCA5A5] flex items-center justify-center transition-colors"
                   >
                     <Trash size={13} />
                   </button>

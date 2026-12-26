@@ -10,7 +10,12 @@ import type {
   DownloadOptions,
   VideoContainer,
 } from '../../shared/types';
-import { isDirectMediaUrl, sanitizeFilename } from '../../shared/urlUtils';
+import {
+  formatClipTimestamp,
+  isDirectMediaUrl,
+  parseClipTimestamp,
+  sanitizeFilename,
+} from '../../shared/urlUtils';
 import { killProcessTree, resolveBinary } from './binaries';
 import { getSiphonSessionCookieHeader, isCookieAccessError, resolveCookieArgs } from './cookies';
 import { matchMusicTrackToYoutube } from './musicResolver';
@@ -414,19 +419,79 @@ export class DownloadExecutor {
       this.callbacks.onJobUpdated({ ...job });
     };
 
-    const safeTitle = sanitizeFilename(job.title || 'video', 110);
+    const trimStartSec = parseClipTimestamp(job.options.clipStart);
+    const trimEndSec = parseClipTimestamp(job.options.clipEnd);
+    const hasTrim =
+      (trimStartSec !== null && trimStartSec > 0) ||
+      (trimEndSec !== null && (trimStartSec === null || trimEndSec > trimStartSec));
+    const trimTag = hasTrim
+      ? ` [${trimStartSec !== null ? formatClipTimestamp(trimStartSec).replace(/:/g, '.') : '0.00'}-${
+          trimEndSec !== null ? formatClipTimestamp(trimEndSec).replace(/:/g, '.') : 'end'
+        }]`
+      : '';
+    const safeTitle = sanitizeFilename(`${job.title || 'video'}${trimTag}`, 110);
     const resTag = job.options.resolution === 'best' ? 'best' : `${job.options.resolution}p`;
     const ffmpegDir = path.dirname(ffBin.path);
 
-    const runStripAudioVideoCopy = async (inputPath: string, outPath: string): Promise<void> => {
+    const buildYtTrimArgs = (): string[] => {
+      if (!hasTrim) return [];
+      const startStr = trimStartSec !== null ? String(trimStartSec) : '0';
+      const endStr = trimEndSec !== null ? String(trimEndSec) : 'inf';
+      return ['--download-sections', `*${startStr}-${endStr}`, '--force-keyframes-at-cuts'];
+    };
+
+    const buildFfmpegTrimInputArgs = (): string[] => {
+      if (!hasTrim) return [];
+      const args: string[] = [];
+      if (trimStartSec !== null && trimStartSec > 0) args.push('-ss', String(trimStartSec));
+      if (trimEndSec !== null) args.push('-to', String(trimEndSec));
+      return args;
+    };
+
+    const buildMusicMetadataArgs = (): string[] => {
+      if (job.platform !== 'Spotify' && job.platform !== 'Apple Music') return [];
+      const parts = job.title.split(' - ');
+      const artist = parts.length > 1 ? parts[0].trim() : (job.uploader || '').trim();
+      const track = parts.length > 1 ? parts.slice(1).join(' - ').trim() : job.title.trim();
+      const args: string[] = [];
+      if (track) args.push('-metadata', `title=${track}`);
+      if (artist) args.push('-metadata', `artist=${artist}`);
+      return args;
+    };
+
+    const runStripAudioVideoCopy = async (
+      inputPath: string,
+      outPath: string,
+      extraInputArgs: string[] = []
+    ): Promise<void> => {
       try {
-        await this.runFfmpeg(ffBin.path, ['-y', '-i', inputPath, '-c:v', 'copy', '-an', outPath], handle, log);
+        await this.runFfmpeg(
+          ffBin.path,
+          ['-y', ...extraInputArgs, '-i', inputPath, '-c:v', 'copy', '-an', outPath],
+          handle,
+          log
+        );
       } catch (copyErr) {
         if (handle.canceled) throw copyErr;
         log('[FFmpeg] Stream copy incompatible with container; transcoding cleanly to H.264');
         await this.runFfmpeg(
           ffBin.path,
-          ['-y', '-i', inputPath, '-c:v', 'libx264', '-crf', '18', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-an', outPath],
+          [
+            '-y',
+            ...extraInputArgs,
+            '-i',
+            inputPath,
+            '-c:v',
+            'libx264',
+            '-crf',
+            '18',
+            '-preset',
+            'veryfast',
+            '-pix_fmt',
+            'yuv420p',
+            '-an',
+            outPath,
+          ],
           handle,
           log
         );
@@ -459,6 +524,10 @@ export class DownloadExecutor {
       }
       if (job.userAgent) {
         args.push('--user-agent', job.userAgent);
+      }
+      const ytTrim = buildYtTrimArgs();
+      if (ytTrim.length > 0) {
+        args.push(...ytTrim);
       }
       return args;
     };
@@ -537,13 +606,21 @@ export class DownloadExecutor {
           await this.downloadDirectHttp(job.downloadUrl, rawPath, handle, job, settings, { offset: 0, span: 85 });
 
           const finalPath = getUniqueFilePath(baseOutputDir, safeTitle, job.options.videoContainer);
-          if (srcExt === job.options.videoContainer || !ffBin.exists) {
+          if (!hasTrim && (srcExt === job.options.videoContainer || !ffBin.exists)) {
             moveFileSafe(rawPath, finalPath);
           } else {
             job.status = 'muxing';
-            job.phaseLabel = `Remuxing to ${job.options.videoContainer.toUpperCase()}...`;
+            job.phaseLabel = hasTrim
+              ? `Trimming clip to ${job.options.videoContainer.toUpperCase()}...`
+              : `Remuxing to ${job.options.videoContainer.toUpperCase()}...`;
             this.callbacks.onJobUpdated({ ...job });
-            await this.runFfmpeg(ffBin.path, ['-y', '-i', rawPath, '-c', 'copy', finalPath], handle, log);
+            const trimArgs = buildFfmpegTrimInputArgs();
+            await this.runFfmpeg(
+              ffBin.path,
+              ['-y', ...trimArgs, '-i', rawPath, '-c', 'copy', finalPath],
+              handle,
+              log
+            );
           }
           producedPaths.push(finalPath);
           job.primaryFilePath = finalPath;
@@ -598,7 +675,7 @@ export class DownloadExecutor {
           const rawPath = path.join(tempDir, `raw.${srcExt}`);
           await this.downloadDirectHttp(job.downloadUrl, rawPath, handle, job, settings, { offset: 0, span: 75 });
           const finalPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, audioExt);
-          if (srcExt === audioExt) {
+          if (!hasTrim && srcExt === audioExt) {
             moveFileSafe(rawPath, finalPath);
           } else {
             if (!ffBin.exists) throw new Error('FFmpeg is required to convert direct media to audio.');
@@ -607,7 +684,16 @@ export class DownloadExecutor {
             this.callbacks.onJobUpdated({ ...job });
             await this.runFfmpeg(
               ffBin.path,
-              ['-y', '-i', rawPath, '-vn', ...getFfmpegAudioCodecArgs(audioExt, job.options.audioBitrate), finalPath],
+              [
+                '-y',
+                ...buildFfmpegTrimInputArgs(),
+                '-i',
+                rawPath,
+                '-vn',
+                ...getFfmpegAudioCodecArgs(audioExt, job.options.audioBitrate),
+                ...buildMusicMetadataArgs(),
+                finalPath,
+              ],
               handle,
               log
             );
@@ -639,7 +725,21 @@ export class DownloadExecutor {
           const srcFile = files[0];
           const finalExt = path.extname(srcFile).slice(1) || audioExt;
           const finalPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, finalExt);
-          moveFileSafe(srcFile, finalPath);
+          const musicMeta = buildMusicMetadataArgs();
+          if (musicMeta.length > 0 && ffBin.exists && finalExt !== 'wav') {
+            try {
+              await this.runFfmpeg(
+                ffBin.path,
+                ['-y', '-i', srcFile, '-c', 'copy', ...musicMeta, finalPath],
+                handle,
+                log
+              );
+            } catch {
+              moveFileSafe(srcFile, finalPath);
+            }
+          } else {
+            moveFileSafe(srcFile, finalPath);
+          }
           producedPaths.push(finalPath);
           job.primaryFilePath = finalPath;
           job.audioFilePath = finalPath;
@@ -671,7 +771,8 @@ export class DownloadExecutor {
           job.progress = 72;
           this.callbacks.onJobUpdated({ ...job });
 
-          await runStripAudioVideoCopy(rawPath, videoOutPath);
+          const directTrim = buildFfmpegTrimInputArgs();
+          await runStripAudioVideoCopy(rawPath, videoOutPath, directTrim);
           job.progress = 86;
           this.callbacks.onJobUpdated({ ...job });
 
@@ -679,7 +780,7 @@ export class DownloadExecutor {
           if (streams.hasAudio) {
             await this.runFfmpeg(
               ffBin.path,
-              ['-y', '-i', rawPath, '-vn', ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate), audioOutPath],
+              ['-y', ...directTrim, '-i', rawPath, '-vn', ...getFfmpegAudioCodecArgs(audExt, job.options.audioBitrate), audioOutPath],
               handle,
               log
             );
@@ -820,11 +921,12 @@ export class DownloadExecutor {
         }
 
         const streams = await probeHasStreams(fpBin.path, rawVidFile);
-        if (streams.hasAudio && ffBin.exists) {
+        const directTrim = isDirectFile ? buildFfmpegTrimInputArgs() : [];
+        if ((streams.hasAudio || directTrim.length > 0) && ffBin.exists) {
           job.status = 'muxing';
-          job.phaseLabel = 'Stripping audio track...';
+          job.phaseLabel = directTrim.length > 0 ? 'Trimming & stripping audio track...' : 'Stripping audio track...';
           this.callbacks.onJobUpdated({ ...job });
-          await runStripAudioVideoCopy(rawVidFile, finalPath);
+          await runStripAudioVideoCopy(rawVidFile, finalPath, directTrim);
         } else {
           moveFileSafe(rawVidFile, finalPath);
         }

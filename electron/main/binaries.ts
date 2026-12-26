@@ -46,9 +46,23 @@ async function findInPath(exeName: string): Promise<string | null> {
   }
 }
 
+let userOverrideBinDir: string | null = null;
+
+export function setUserBinOverrideDir(dir: string): void {
+  userOverrideBinDir = dir;
+}
+
 export async function resolveBinary(name: 'yt-dlp' | 'ffmpeg' | 'ffprobe'): Promise<ResolvedBinary> {
   const ext = process.platform === 'win32' ? '.exe' : '';
   const filename = `${name}${ext}`;
+
+  // 0. User-updated override binary (e.g. after 1-click yt-dlp self-update)
+  if (userOverrideBinDir) {
+    const userPath = path.join(userOverrideBinDir, filename);
+    if (fs.existsSync(userPath)) {
+      return { path: userPath, bundled: true, exists: true };
+    }
+  }
 
   // 1. Packaged / resources/bin (highest priority — standalone bundled binaries)
   const binDir = getBundledBinDir();
@@ -131,6 +145,59 @@ export async function checkBinaryHealth(forceRefresh = false): Promise<BinaryHea
     snifferReady: true,
   };
   return cachedHealth;
+}
+
+/**
+ * Downloads the latest official standalone yt-dlp.exe release into a user-writable directory
+ * and verifies execution before atomically swapping it into place.
+ */
+export async function updateYtDlpBinary(targetDir: string): Promise<{
+  ok: boolean;
+  version?: string;
+  error?: string;
+}> {
+  const ext = process.platform === 'win32' ? '.exe' : '';
+  const url =
+    process.platform === 'win32'
+      ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
+      : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+
+  fs.mkdirSync(targetDir, { recursive: true });
+  const tmpPath = path.join(targetDir, `yt-dlp.download${ext}`);
+  const finalPath = path.join(targetDir, `yt-dlp${ext}`);
+
+  try {
+    const res = await fetch(url, { redirect: 'follow' });
+    if (!res.ok || !res.body) {
+      throw new Error(`GitHub release returned HTTP ${res.status}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 5_000_000) {
+      throw new Error('Downloaded yt-dlp binary looks truncated');
+    }
+    fs.writeFileSync(tmpPath, buf);
+    if (process.platform !== 'win32') {
+      fs.chmodSync(tmpPath, 0o755);
+    }
+
+    const ver = await probeVersion(tmpPath, ['--version']);
+    if (ver === 'unavailable') {
+      throw new Error('Downloaded yt-dlp failed version check');
+    }
+
+    fs.renameSync(tmpPath, finalPath);
+    userOverrideBinDir = targetDir;
+    cachedHealth = null;
+    await checkBinaryHealth(true);
+    return { ok: true, version: ver };
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /**

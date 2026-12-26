@@ -1,6 +1,7 @@
 appId: com.siphon.desktop
 productName: Siphon
 copyright: Copyright © 2026 Siphon
+compression: store
 electronDist: node_modules/electron/dist
 directories:
   output: release

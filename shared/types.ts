@@ -35,6 +35,8 @@ export interface DownloadOptions {
   audioFormat: AudioFormat;
   audioBitrate: AudioBitrate;
   specificFormatId?: string;
+  clipStart?: string;
+  clipEnd?: string;
   embedThumbnail: boolean;
   downloadSubtitles: boolean;
   perSiteSubfolder: boolean;
@@ -180,6 +182,7 @@ export interface AppSettings {
   bridgeEnabled: boolean;
   bridgePort: number;
   bridgeToken: string;
+  miniBounds?: { x: number; y: number };
 }
 
 export interface ClipboardPrompt {
@@ -238,8 +241,10 @@ export interface SiphonBridgeApi {
   pickCookiesFile: () => Promise<string | null>;
   openSiteLoginWindow: (url: string) => Promise<void>;
   clearSiphonSessionCookies: () => Promise<void>;
-  openFile: (filePath: string) => Promise<void>;
-  revealInFolder: (filePath: string) => Promise<void>;
+  openFile: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+  revealInFolder: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
+  openDownloadsFolder: () => Promise<void>;
+  updateYtDlp: () => Promise<{ ok: boolean; version?: string; error?: string }>;
   copyText: (text: string) => Promise<void>;
   readClipboardText: () => Promise<string>;
   dismissClipboardPrompt: () => Promise<void>;

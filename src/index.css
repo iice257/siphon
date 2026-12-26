@@ -1,23 +1,27 @@
-@import "@fontsource-variable/geist";
-@import "@fontsource-variable/geist-mono";
+@import "@fontsource-variable/space-grotesk";
+@import "@fontsource-variable/syne";
+@import "@fontsource-variable/jetbrains-mono";
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Geist Variable", "Geist", system-ui, -apple-system, sans-serif;
-  --font-mono: "Geist Mono Variable", "Geist Mono", ui-monospace, SFMono-Regular, monospace;
-  --color-obsidian: #0B0C0E;
-  --color-graphite: #111317;
-  --color-surface: #161920;
-  --color-cobalt: #4B91FF;
+  --font-display: "Syne Variable", "Syne", sans-serif;
+  --font-sans: "Space Grotesk Variable", "Space Grotesk", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-carbon: #0A0A0B;
+  --color-deck: #101012;
+  --color-recess: #060607;
+  --color-bone: #F2F0EC;
+  --color-pewter: #94918A;
+  --color-vermilion: #FF541F;
 }
 
 :root {
   color-scheme: dark;
-  --bg-canvas: #0B0C0E;
-  --bg-rail: #0F1115;
-  --bg-elevated: #14171D;
-  --border-hairline: rgba(255, 255, 255, 0.075);
-  --accent: #4B91FF;
+  --bg-carbon: #0A0A0B;
+  --bg-deck: #101012;
+  --bg-recess: #060607;
+  --seam: rgba(255, 255, 255, 0.08);
+  --accent: #FF541F;
 }
 
 * {
@@ -32,6 +36,8 @@ body,
   margin: 0;
   padding: 0;
   font-family: var(--font-sans);
+  background-color: #0A0A0B;
+  color: #F2F0EC;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
 }
@@ -42,6 +48,10 @@ body.surface-mini #root {
   overflow: hidden;
 }
 
+.font-display {
+  font-family: var(--font-display);
+}
+
 .drag-region {
   -webkit-app-region: drag;
 }
@@ -50,34 +60,64 @@ body.surface-mini #root {
   -webkit-app-region: no-drag;
 }
 
-/* Precision double-bezel machined container */
+/* Machined Anodized Hardware Double-Bezel */
 .bezel-outer {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, rgba(255, 255, 255, 0.015) 100%);
-  border: 1px solid rgba(255, 255, 255, 0.085);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055) 0%, rgba(255, 255, 255, 0.015) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.095);
   padding: 4px;
-  border-radius: 18px;
-  box-shadow: 0 18px 42px -18px rgba(0, 0, 0, 0.72);
+  border-radius: 16px;
+  box-shadow: 0 22px 46px -22px rgba(0, 0, 0, 0.9);
 }
 
 .bezel-inner {
-  background: #111318;
-  border-radius: 14px;
+  background: #101012;
+  border-radius: 12px;
   border: 1px solid rgba(255, 255, 255, 0.045);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065);
 }
 
-/* Subtle fixed hardware noise film — zero scroll repaint cost */
+/* Recessed physical input well */
+.hardware-well {
+  background: #070708;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.65);
+}
+
+/* Tactile milled switch / pill */
+.milled-key {
+  background: linear-gradient(180deg, #19191C 0%, #131316 100%);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.milled-key:hover {
+  background: linear-gradient(180deg, #212125 0%, #18181C 100%);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+/* Subtle fixed micro-dot architectural grid texture — zero scroll repaint cost */
 .siphon-grain {
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 40;
-  opacity: 0.022;
-  background-image: radial-gradient(rgba(255, 255, 255, 0.55) 0.5px, transparent 0.5px);
-  background-size: 4px 4px;
+  opacity: 0.025;
+  background-image: radial-gradient(rgba(242, 240, 236, 0.65) 0.5px, transparent 0.5px);
+  background-size: 6px 6px;
 }
 
-/* Ultra-thin studio scrollbars */
+/* Segmented LED meter track overlay */
+.led-track {
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0px,
+    transparent 6px,
+    rgba(10, 10, 11, 0.72) 6px,
+    rgba(10, 10, 11, 0.72) 8px
+  );
+}
+
+/* Precision hairline scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -88,12 +128,12 @@ body.surface-mini #root {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.11);
+  background: rgba(242, 240, 236, 0.12);
   border-radius: 999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(242, 240, 236, 0.24);
 }
 
 @keyframes siphon-pulse {
@@ -102,11 +142,11 @@ body.surface-mini #root {
     transform: scale(1);
   }
   50% {
-    opacity: 0.45;
-    transform: scale(0.88);
+    opacity: 0.4;
+    transform: scale(0.86);
   }
 }
 
 .animate-siphon-pulse {
-  animation: siphon-pulse 2.2s cubic-bezier(0.32, 0.72, 0, 1) infinite;
+  animation: siphon-pulse 2s cubic-bezier(0.32, 0.72, 0, 1) infinite;
 }

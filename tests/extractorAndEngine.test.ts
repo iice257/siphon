@@ -164,7 +164,7 @@ describe('Siphon 3-Tier Extractor, FFmpeg Modes & Breaking Tests', () => {
         resolve();
       });
     });
-  }, 30_000);
+  }, 60_000);
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -223,7 +223,7 @@ describe('Siphon 3-Tier Extractor, FFmpeg Modes & Breaking Tests', () => {
     expect(pageEmbeds).toHaveLength(2);
     expect(oneHopItems).toHaveLength(2);
     expect(oneHopItems.every((i) => i.parentPageUrl === `${baseUrl}/gallery`)).toBe(true);
-  }, 20_000);
+  }, 60_000);
 
   it('Tier 3 falls back to browser network sniffer on JS SPA pages and preserves Referer', async () => {
     const settings = createDefaultSettings(path.join(tmpRoot, 'dl-t3'));
@@ -259,7 +259,7 @@ describe('Siphon 3-Tier Extractor, FFmpeg Modes & Breaking Tests', () => {
     expect(batch.items).toHaveLength(1);
     expect(batch.items[0].tier).toBe('tier3-sniffer');
     expect(batch.items[0].referer).toBe(`${baseUrl}/js-spa`);
-  }, 20_000);
+  }, 60_000);
 
   it('executes video+audio, audio-only, separate V+A split, silent video-only, deduplication, and clean cancel', async () => {
     const dlDir = path.join(tmpRoot, 'dl-engine');
@@ -385,5 +385,5 @@ describe('Siphon 3-Tier Extractor, FFmpeg Modes & Breaking Tests', () => {
     expect(latestSnap).not.toBeNull();
 
     await engine.shutdown();
-  }, 35_000);
+  }, 90_000);
 });

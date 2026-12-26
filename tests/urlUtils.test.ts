@@ -6,6 +6,7 @@ import {
   extractUrlsFromText,
   isDirectMediaUrl,
   normalizeSocialUrl,
+  parseClipTimestamp,
   sanitizeFilename,
   scoreCandidateLink,
 } from '../shared/urlUtils';
@@ -97,5 +98,13 @@ describe('urlUtils', () => {
     expect(sanitizeFilename('My <Cool>: Video? / Part*1...')).toBe('My Cool Video Part 1');
     expect(sanitizeFilename('CON')).toBe('CON_file');
     expect(sanitizeFilename('   ')).toBe('video');
+  });
+
+  it('parses flexible clip trim timestamps (SS, MM:SS, HH:MM:SS)', () => {
+    expect(parseClipTimestamp('42')).toBe(42);
+    expect(parseClipTimestamp('1:15')).toBe(75);
+    expect(parseClipTimestamp('01:02:30')).toBe(3750);
+    expect(parseClipTimestamp('  ')).toBeNull();
+    expect(parseClipTimestamp('invalid')).toBeNull();
   });
 });

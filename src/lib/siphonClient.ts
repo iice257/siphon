@@ -341,8 +341,16 @@ class WebCompanionClient implements SiphonBridgeApi {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
   async clearSiphonSessionCookies(): Promise<void> {}
-  async openFile(): Promise<void> {}
-  async revealInFolder(): Promise<void> {}
+  async openFile(): Promise<{ ok: boolean; error?: string }> {
+    return { ok: false, error: 'Available in Siphon Desktop' };
+  }
+  async revealInFolder(): Promise<{ ok: boolean; error?: string }> {
+    return { ok: false, error: 'Available in Siphon Desktop' };
+  }
+  async openDownloadsFolder(): Promise<void> {}
+  async updateYtDlp(): Promise<{ ok: boolean; version?: string; error?: string }> {
+    return { ok: false, error: 'Available in Siphon Desktop' };
+  }
   async copyText(text: string): Promise<void> {
     await navigator.clipboard?.writeText(text).catch(() => {});
   }

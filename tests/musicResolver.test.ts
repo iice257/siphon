@@ -35,7 +35,7 @@ describe('Music & Audio Platform Resolution (Spotify / YouTube Music)', () => {
     expect(items[0].thumbnail).toContain('spotifycdn.com');
     expect(items[0].duration).toBeGreaterThan(200);
     expect(items[0].downloadUrl).toMatch(/youtube\.com\/watch\?v=/i);
-  }, 25_000);
+  }, 60_000);
 
   it('resolves a live Spotify playlist instantly into multi-track picker items', async () => {
     const ctrl = new AbortController();

@@ -31,6 +31,7 @@ import {
   isKnownVideoHost,
 } from '../../shared/urlUtils';
 import { LocalBridgeServer } from './bridgeServer';
+import { setUserBinOverrideDir, updateYtDlpBinary } from './binaries';
 import { clearSiphonSession, openSiteLoginWindow, sniffPageForMedia } from './sniffer';
 import { EngineStore } from './store';
 
@@ -197,10 +198,17 @@ function createMiniWindow(): BrowserWindow {
   }
 
   const workArea = screen.getPrimaryDisplay().workArea;
-  const width = 432;
-  const height = 104;
-  const x = Math.round(workArea.x + workArea.width - width - 24);
-  const y = Math.round(workArea.y + workArea.height - height - 24);
+  const width = 436;
+  const height = 108;
+  let x = Math.round(workArea.x + workArea.width - width - 24);
+  let y = Math.round(workArea.y + workArea.height - height - 24);
+
+  const savedBounds = engine.getSettings().miniBounds;
+  if (savedBounds && Number.isFinite(savedBounds.x) && Number.isFinite(savedBounds.y)) {
+    const disp = screen.getDisplayNearestPoint({ x: savedBounds.x, y: savedBounds.y }).workArea;
+    x = Math.max(disp.x + 8, Math.min(disp.x + disp.width - width - 8, Math.round(savedBounds.x)));
+    y = Math.max(disp.y + 8, Math.min(disp.y + disp.height - height - 8, Math.round(savedBounds.y)));
+  }
 
   const win = new BrowserWindow({
     width,
@@ -237,7 +245,18 @@ function createMiniWindow(): BrowserWindow {
 
   win.on('show', () => engine.setSurfaceState({ miniOpen: true }));
   win.on('hide', () => engine.setSurfaceState({ miniOpen: false }));
+  let moveSaveTimer: NodeJS.Timeout | null = null;
+  win.on('moved', () => {
+    if (win.isDestroyed()) return;
+    if (moveSaveTimer) clearTimeout(moveSaveTimer);
+    moveSaveTimer = setTimeout(() => {
+      if (win.isDestroyed()) return;
+      const [mx, my] = win.getPosition();
+      engine.updateSettings({ miniBounds: { x: mx, y: my } });
+    }, 450);
+  });
   win.on('closed', () => {
+    if (moveSaveTimer) clearTimeout(moveSaveTimer);
     miniWin = null;
     engine.setSurfaceState({ miniOpen: false });
   });
@@ -262,7 +281,7 @@ function setMiniExpanded(expanded: boolean): void {
   if (!miniWin || miniWin.isDestroyed()) return;
   const [curX, curY] = miniWin.getPosition();
   const [curW, curH] = miniWin.getSize();
-  const targetH = expanded ? 332 : 104;
+  const targetH = expanded ? 344 : 108;
   if (curH === targetH) return;
 
   // Anchor bottom edge so the pill grows upward smoothly above the Windows taskbar
@@ -555,17 +574,38 @@ function wireIpcHandlers(): void {
   });
 
   ipcMain.handle('siphon:openFile', async (_e, filePath: string) => {
-    if (filePath && fs.existsSync(filePath)) {
-      await shell.openPath(filePath);
+    if (!filePath || !fs.existsSync(filePath)) {
+      return { ok: false, error: 'File was moved or deleted from disk. Click Retry to download again.' };
     }
+    const err = await shell.openPath(filePath);
+    return err ? { ok: false, error: err } : { ok: true };
   });
 
   ipcMain.handle('siphon:revealInFolder', (_e, filePath: string) => {
     if (filePath && fs.existsSync(filePath)) {
       shell.showItemInFolder(filePath);
-    } else {
-      shell.openPath(engine.getSettings().downloadDir).catch(() => {});
+      return { ok: true };
     }
+    if (fs.existsSync(engine.getSettings().downloadDir)) {
+      shell.openPath(engine.getSettings().downloadDir).catch(() => {});
+      return { ok: false, error: 'File no longer exists at saved path — opened Downloads folder instead.' };
+    }
+    return { ok: false, error: 'Download folder not found.' };
+  });
+
+  ipcMain.handle('siphon:openDownloadsFolder', async () => {
+    const dir = engine.getSettings().downloadDir;
+    fs.mkdirSync(dir, { recursive: true });
+    await shell.openPath(dir);
+  });
+
+  ipcMain.handle('siphon:updateYtDlp', async () => {
+    const binOverrideDir = path.join(app.getPath('userData'), 'bin');
+    const res = await updateYtDlpBinary(binOverrideDir);
+    if (res.ok) {
+      await engine.refreshHealth();
+    }
+    return res;
   });
 
   ipcMain.handle('siphon:copyText', (_e, text: string) => {
@@ -631,6 +671,7 @@ app.on('second-instance', () => {
 });
 
 app.whenReady().then(async () => {
+  setUserBinOverrideDir(path.join(app.getPath('userData'), 'bin'));
   const statePath = path.join(app.getPath('userData'), 'siphon-state.json');
   const defaultDl = path.join(app.getPath('downloads'), 'Siphon');
 
