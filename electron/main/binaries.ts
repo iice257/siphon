@@ -48,8 +48,33 @@ async function findInPath(exeName: string): Promise<string | null> {
 
 let userOverrideBinDir: string | null = null;
 
-export function setUserBinOverrideDir(dir: string): void {
+export function setUserBinOverrideDir(dir: string | null): void {
   userOverrideBinDir = dir;
+}
+
+/**
+ * Resolves a binary inside a directory.
+ * For `yt-dlp`, prefers the pre-extracted PyInstaller `--onedir` layout
+ * (`<dir>/yt-dlp/yt-dlp[.exe]`) before falling back to the legacy single-file
+ * `--onefile` binary (`<dir>/yt-dlp[.exe]`) so existing installs and tests stay
+ * 100% backward-compatible while avoiding the per-spawn `--onefile` temp unpack tax.
+ */
+function resolveCandidateInDir(
+  dir: string,
+  name: 'yt-dlp' | 'ffmpeg' | 'ffprobe',
+  filename: string
+): string | null {
+  if (name === 'yt-dlp') {
+    const onedirPath = path.join(dir, 'yt-dlp', filename);
+    if (fs.existsSync(onedirPath)) {
+      return onedirPath;
+    }
+  }
+  const singleFilePath = path.join(dir, filename);
+  if (fs.existsSync(singleFilePath)) {
+    return singleFilePath;
+  }
+  return null;
 }
 
 export async function resolveBinary(name: 'yt-dlp' | 'ffmpeg' | 'ffprobe'): Promise<ResolvedBinary> {
@@ -58,8 +83,8 @@ export async function resolveBinary(name: 'yt-dlp' | 'ffmpeg' | 'ffprobe'): Prom
 
   // 0. User-updated override binary (e.g. after 1-click yt-dlp self-update)
   if (userOverrideBinDir) {
-    const userPath = path.join(userOverrideBinDir, filename);
-    if (fs.existsSync(userPath)) {
+    const userPath = resolveCandidateInDir(userOverrideBinDir, name, filename);
+    if (userPath) {
       return { path: userPath, bundled: true, exists: true };
     }
   }
@@ -67,8 +92,8 @@ export async function resolveBinary(name: 'yt-dlp' | 'ffmpeg' | 'ffprobe'): Prom
   // 1. Packaged / resources/bin (highest priority — standalone bundled binaries)
   const binDir = getBundledBinDir();
   if (binDir) {
-    const bundledPath = path.join(binDir, filename);
-    if (fs.existsSync(bundledPath)) {
+    const bundledPath = resolveCandidateInDir(binDir, name, filename);
+    if (bundledPath) {
       return { path: bundledPath, bundled: true, exists: true };
     }
   }
@@ -147,24 +172,171 @@ export async function checkBinaryHealth(forceRefresh = false): Promise<BinaryHea
   return cachedHealth;
 }
 
+async function extractZipArchive(zipPath: string, destDir: string): Promise<void> {
+  fs.mkdirSync(destDir, { recursive: true });
+  try {
+    // Windows 10/11 includes native bsdtar (tar.exe), which extracts .zip archives much faster than Expand-Archive.
+    await execFileAsync('tar.exe', ['-xf', zipPath, '-C', destDir], {
+      timeout: 60_000,
+      windowsHide: true,
+    });
+    return;
+  } catch {
+    // Fallback to PowerShell Expand-Archive if tar.exe is unavailable or rejects the archive.
+  }
+
+  const escapedZip = zipPath.replace(/'/g, "''");
+  const escapedDest = destDir.replace(/'/g, "''");
+  await execFileAsync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-ExecutionPolicy',
+      'Bypass',
+      '-Command',
+      `Expand-Archive -LiteralPath '${escapedZip}' -DestinationPath '${escapedDest}' -Force`,
+    ],
+    {
+      timeout: 90_000,
+      windowsHide: true,
+    }
+  );
+}
+
+async function installYtDlpOnedirZip(targetDir: string): Promise<string> {
+  const zipUrl = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip';
+  const zipTmpPath = path.join(targetDir, 'yt-dlp_win.download.zip');
+  const stageDir = path.join(targetDir, 'yt-dlp.staging');
+  const finalDir = path.join(targetDir, 'yt-dlp');
+  const backupDir = path.join(targetDir, 'yt-dlp.prev');
+  const legacySingleFile = path.join(targetDir, 'yt-dlp.exe');
+
+  const cleanupTemp = () => {
+    try {
+      if (fs.existsSync(zipTmpPath)) fs.rmSync(zipTmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    try {
+      if (fs.existsSync(stageDir)) fs.rmSync(stageDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    cleanupTemp();
+    const res = await fetch(zipUrl, { redirect: 'follow' });
+    if (!res.ok || !res.body) {
+      throw new Error(`GitHub release returned HTTP ${res.status} for yt-dlp_win.zip`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 5_000_000) {
+      throw new Error('Downloaded yt-dlp_win.zip looks truncated');
+    }
+    fs.writeFileSync(zipTmpPath, buf);
+
+    await extractZipArchive(zipTmpPath, stageDir);
+
+    // Official yt-dlp_win.zip places yt-dlp.exe + _internal/ at archive root; handle nested yt-dlp/ defensively too.
+    let stagedRoot = stageDir;
+    let stagedExe = path.join(stageDir, 'yt-dlp.exe');
+    if (!fs.existsSync(stagedExe)) {
+      const nestedRoot = path.join(stageDir, 'yt-dlp');
+      const nestedExe = path.join(nestedRoot, 'yt-dlp.exe');
+      if (fs.existsSync(nestedExe)) {
+        stagedRoot = nestedRoot;
+        stagedExe = nestedExe;
+      } else {
+        throw new Error('Extracted yt-dlp_win.zip is missing yt-dlp.exe');
+      }
+    }
+
+    const ver = await probeVersion(stagedExe, ['--version']);
+    if (ver === 'unavailable') {
+      throw new Error('Extracted yt-dlp (--onedir) failed version check');
+    }
+
+    // Atomic directory swap with rollback if the rename fails (e.g. file lock).
+    try {
+      if (fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+
+    let movedExisting = false;
+    try {
+      if (fs.existsSync(finalDir)) {
+        fs.renameSync(finalDir, backupDir);
+        movedExisting = true;
+      }
+      fs.renameSync(stagedRoot, finalDir);
+    } catch (swapErr) {
+      if (movedExisting && !fs.existsSync(finalDir) && fs.existsSync(backupDir)) {
+        try {
+          fs.renameSync(backupDir, finalDir);
+        } catch {
+          // ignore
+        }
+      }
+      throw swapErr;
+    }
+
+    // Best-effort cleanup of previous backup, staging artifacts, and legacy single-file binary.
+    try {
+      if (fs.existsSync(backupDir)) fs.rmSync(backupDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    try {
+      if (fs.existsSync(legacySingleFile)) fs.rmSync(legacySingleFile, { force: true });
+    } catch {
+      // ignore
+    }
+    cleanupTemp();
+    return ver;
+  } catch (err) {
+    cleanupTemp();
+    throw err;
+  }
+}
+
 /**
- * Downloads the latest official standalone yt-dlp.exe release into a user-writable directory
+ * Downloads the latest official yt-dlp release into a user-writable directory
  * and verifies execution before atomically swapping it into place.
+ * On Windows, prefers the PyInstaller `--onedir` bundle (`yt-dlp_win.zip`) to eliminate
+ * the per-spawn `--onefile` temp unpack penalty, with automatic fallback to standalone `yt-dlp.exe`.
  */
 export async function updateYtDlpBinary(targetDir: string): Promise<{
   ok: boolean;
   version?: string;
   error?: string;
 }> {
+  fs.mkdirSync(targetDir, { recursive: true });
+
+  // On Windows, prefer official --onedir bundle (yt-dlp_win.zip) with clean fallback to yt-dlp.exe.
+  if (process.platform === 'win32') {
+    try {
+      const ver = await installYtDlpOnedirZip(targetDir);
+      userOverrideBinDir = targetDir;
+      cachedHealth = null;
+      await checkBinaryHealth(true);
+      return { ok: true, version: ver };
+    } catch {
+      // Fall through cleanly to single-file yt-dlp.exe download below.
+    }
+  }
+
   const ext = process.platform === 'win32' ? '.exe' : '';
   const url =
     process.platform === 'win32'
       ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
       : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
 
-  fs.mkdirSync(targetDir, { recursive: true });
   const tmpPath = path.join(targetDir, `yt-dlp.download${ext}`);
   const finalPath = path.join(targetDir, `yt-dlp${ext}`);
+  const staleOnedirDir = path.join(targetDir, 'yt-dlp');
 
   try {
     const res = await fetch(url, { redirect: 'follow' });
@@ -186,6 +358,14 @@ export async function updateYtDlpBinary(targetDir: string): Promise<{
     }
 
     fs.renameSync(tmpPath, finalPath);
+    // Remove any older --onedir directory so resolveBinary picks up the freshly updated single-file binary.
+    try {
+      if (fs.existsSync(staleOnedirDir)) {
+        fs.rmSync(staleOnedirDir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore
+    }
     userOverrideBinDir = targetDir;
     cachedHealth = null;
     await checkBinaryHealth(true);

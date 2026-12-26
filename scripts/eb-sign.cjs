@@ -8,7 +8,8 @@ exports.default = async function sign(configuration) {
   const filePath = configuration.path;
   if (!filePath || !/\.(exe|dll|msi)$/i.test(filePath)) return;
 
-  // Preserve upstream Microsoft ISG reputation hashes of bundled yt-dlp/ffmpeg/ffprobe
+  // Preserve upstream Microsoft ISG reputation hashes of bundled yt-dlp (--onedir yt-dlp.exe
+  // and _internal/*.dll, or fallback standalone yt-dlp.exe), ffmpeg.exe, and ffprobe.exe
   // unless explicitly signing with a commercial/Azure Trusted Signing cert.
   if (
     /[\\/]resources[\\/]bin[\\/]/i.test(filePath) &&
