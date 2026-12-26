@@ -1,6 +1,6 @@
 # Siphon
 
-Open-source, 3-tier Windows desktop video & audio downloader built with Electron, React, TypeScript, Tailwind CSS, `yt-dlp`, and `FFmpeg` — paired with a Web Companion.
+Open-source, 3-tier Windows desktop video & audio downloader built with Electron, React, TypeScript, Tailwind CSS, `yt-dlp`, and `FFmpeg` — paired with a live Web Companion at **[siphon.kingsleyaremu.com](https://siphon.kingsleyaremu.com)**.
 
 > **Contributions are welcome.** Fork it, open an issue, or send a PR for macOS/Linux builds, new site resolvers, browser extensions, presets, or test cases. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -48,7 +48,9 @@ npm run sign:win          # Authenticode-sign .exe artifacts & export local trus
 
 ## Web Companion & Local Desktop Bridge
 
-The Web Companion deploys cleanly to Vercel (`npm run build:web`, configured in `vercel.json`). Open it from another browser or device to grab direct media URLs directly, or pair it with a running Siphon desktop deck via `Settings > Web Companion Bridge` (`http://127.0.0.1:47821`) to dispatch full 3-tier captures remotely.
+Live Web Companion: **[https://siphon.kingsleyaremu.com](https://siphon.kingsleyaremu.com)**
+
+Open it from another browser or device to grab direct media URLs directly, or pair it with a running Siphon desktop deck via `Settings > Web Companion Bridge` (`http://127.0.0.1:47821`) to dispatch full 3-tier captures remotely. Deploys automatically to Vercel via `vercel.json`.
 
 ## Contributing
 

@@ -5,6 +5,7 @@
   "description": "Universal 3-tier desktop video & audio downloader with Full Workspace, Mini Drop-Box, and Quick-Grab Tray modes.",
   "author": "Kingsley Aremu",
   "license": "MIT",
+  "homepage": "https://siphon.kingsleyaremu.com",
   "repository": {
     "type": "git",
     "url": "https://github.com/iice257/siphon.git"
