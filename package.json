@@ -26,7 +26,7 @@
   "main": "dist-electron/electron/main/index.js",
   "scripts": {
     "dev": "vite",
-    "dev:electron": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && tsc -p tsconfig.electron.json && electron .\"",
+    "dev:electron": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && tsc -p tsconfig.electron.json && set SIPHON_DEV=1&& electron .\"",
     "build": "vite build",
     "build:web": "vite build",
     "build:electron": "tsc -p tsconfig.electron.json && vite build",
