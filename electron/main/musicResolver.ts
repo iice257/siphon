@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import * as cheerio from 'cheerio';
 import type { ResolvedMediaItem } from '../../shared/types';
 import { canonicalizeUrl } from '../../shared/urlUtils';
 import { killProcessTree, resolveBinary } from './binaries';
@@ -337,6 +336,11 @@ export async function resolveSpotifyMedia(
   });
 }
 
+let cheerioMod: typeof import('cheerio') | null = null;
+function getCheerio(): typeof import('cheerio') {
+  return (cheerioMod ??= require('cheerio') as typeof import('cheerio'));
+}
+
 /**
  * Resolves Apple Music song/album links via HTML JSON-LD / OpenGraph -> YouTube Music audio match.
  */
@@ -364,7 +368,7 @@ export async function resolveAppleMusicMedia(
     signal.removeEventListener('abort', onAbort);
   }
 
-  const $ = cheerio.load(html);
+  const $ = getCheerio().load(html);
   const ogTitle = ($('meta[property="og:title"]').attr('content') || $('title').text() || '')
     .replace(/\s*on Apple Music\s*$/i, '')
     .replace(/\s*-\s*Song by\s*/i, ' - ')

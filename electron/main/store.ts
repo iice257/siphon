@@ -85,6 +85,7 @@ export class EngineStore {
   private persistTimer: NodeJS.Timeout | null = null;
   private emitTimer: NodeJS.Timeout | null = null;
   private dirtyEmit = false;
+  private isShutDown = false;
 
   constructor(opts: {
     stateFilePath: string;
@@ -126,9 +127,19 @@ export class EngineStore {
     this.loadPersisted();
   }
 
+  public ensureDownloadDir(): void {
+    try {
+      fs.mkdirSync(this.settings.downloadDir, { recursive: true });
+    } catch {
+      // Ignore if a saved external drive/path is temporarily unavailable at boot
+    }
+  }
+
   public async init(): Promise<void> {
-    fs.mkdirSync(this.settings.downloadDir, { recursive: true });
-    this.health = await checkBinaryHealth(true);
+    this.ensureDownloadDir();
+    const health = await checkBinaryHealth(true);
+    if (this.isShutDown) return;
+    this.health = health;
     this.emitNow();
   }
 
@@ -584,6 +595,7 @@ export class EngineStore {
   }
 
   public async shutdown(): Promise<void> {
+    this.isShutDown = true;
     if (this.probeAbort) this.probeAbort.abort();
     await this.executor.cancelAll();
     this.persistNow();
