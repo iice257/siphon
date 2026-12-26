@@ -25,3 +25,16 @@ foreach ($lnkPath in $Targets) {
   $sc.Save()
   Write-Host "[launcher] Created $lnkPath"
 }
+
+# Register per-user Windows AppUserModelId so Action Center notifications show "Siphon" + icon (never raw IDs)
+$AumidRegPath = "HKCU:\Software\Classes\AppUserModelId\Siphon"
+$PngIconPath = Join-Path $Root "build\icon.png"
+New-Item -Path $AumidRegPath -Force | Out-Null
+Set-ItemProperty -Path $AumidRegPath -Name "DisplayName" -Value "Siphon" -Type String
+if (Test-Path $PngIconPath) {
+  Set-ItemProperty -Path $AumidRegPath -Name "IconUri" -Value $PngIconPath -Type String
+}
+if (Test-Path "HKCU:\Software\Classes\AppUserModelId\com.siphon.desktop") {
+  Remove-Item -Path "HKCU:\Software\Classes\AppUserModelId\com.siphon.desktop" -Recurse -Force -ErrorAction SilentlyContinue
+}
+Write-Host "[launcher] Registered Windows notification DisplayName='Siphon'"

@@ -1,7 +1,9 @@
 import React from 'react';
 import {
+  ArrowUpRight,
   ClipboardText,
   FolderOpen,
+  GitBranch,
   Minus,
   PictureInPicture,
   PlugsConnected,
@@ -140,18 +142,30 @@ export const TitleBar: React.FC<TitleBarProps> = ({
             </button>
           </>
         ) : (
-          <button
-            type="button"
-            onClick={onOpenBridgeModal}
-            className={`h-7 px-3 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition-all active:scale-[0.98] ${
-              bridgeConnected
-                ? 'bg-[#38D399]/12 border-[#38D399]/35 text-[#6EE7B7]'
-                : 'bg-[#FF541F]/16 border-[#FF541F]/40 text-[#FF8C66] hover:bg-[#FF541F]/24'
-            }`}
-          >
-            <PlugsConnected size={13} weight="regular" />
-            <span>{bridgeConnected ? 'Desktop Bridge Live' : 'Connect Desktop / Get .exe'}</span>
-          </button>
+          <div className="flex items-center gap-1.5">
+            <a
+              href="https://github.com/iice257/siphon"
+              target="_blank"
+              rel="noreferrer"
+              className="h-7 px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 milled-key text-[#C5C2BA] hover:text-[#F2F0EC] transition-all"
+            >
+              <GitBranch size={13} weight="regular" />
+              <span>GitHub</span>
+              <ArrowUpRight size={11} className="opacity-65" />
+            </a>
+            <button
+              type="button"
+              onClick={onOpenBridgeModal}
+              className={`h-7 px-3 rounded-lg text-[11px] font-medium flex items-center gap-1.5 border transition-all active:scale-[0.98] ${
+                bridgeConnected
+                  ? 'bg-[#38D399]/12 border-[#38D399]/35 text-[#6EE7B7]'
+                  : 'bg-[#FF541F]/16 border-[#FF541F]/40 text-[#FF8C66] hover:bg-[#FF541F]/24'
+              }`}
+            >
+              <PlugsConnected size={13} weight="regular" />
+              <span>{bridgeConnected ? 'Desktop Bridge Live' : 'Pair Desktop / Get App'}</span>
+            </button>
+          </div>
         )}
       </div>
     </header>

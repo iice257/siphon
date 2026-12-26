@@ -140,20 +140,30 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({ onClose, onConnectionC
             </div>
           </form>
 
-          <div className="border-t border-white/[0.07] pt-4 flex items-center justify-between gap-3">
+          <div className="border-t border-white/[0.07] pt-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5 text-[11.5px] text-[#94918A]">
               <ShieldCheck size={17} className="text-[#FF7447] shrink-0" />
-              <span>Windows x64 Desktop Deck with bundled yt-dlp + FFmpeg + Chromium Sniffer</span>
+              <span>Open-source Windows x64 Desktop Deck (MIT) — bundled yt-dlp, FFmpeg &amp; Chromium Sniffer</span>
             </div>
-            <a
-              href="https://github.com"
-              target="_blank"
-              rel="noreferrer"
-              className="shrink-0 h-8 px-3 rounded-lg milled-key text-[11.5px] text-[#F2F0EC] inline-flex items-center gap-1.5"
-            >
-              <DownloadSimple size={13} />
-              <span>Releases</span>
-            </a>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <a
+                href="https://github.com/iice257/siphon"
+                target="_blank"
+                rel="noreferrer"
+                className="h-8 px-3 rounded-lg milled-key text-[11.5px] text-[#F2F0EC] inline-flex items-center gap-1.5"
+              >
+                <DownloadSimple size={13} />
+                <span>GitHub Repo</span>
+              </a>
+              <a
+                href="https://github.com/iice257/siphon/blob/main/CONTRIBUTING.md"
+                target="_blank"
+                rel="noreferrer"
+                className="h-8 px-3 rounded-lg milled-key text-[11.5px] text-[#A9A69E] hover:text-[#F2F0EC] inline-flex items-center gap-1.5"
+              >
+                <span>Contribute</span>
+              </a>
+            </div>
           </div>
         </div>
       </motion.div>

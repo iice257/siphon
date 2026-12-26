@@ -42,7 +42,8 @@ if (!gotLock) {
   process.exit(0);
 }
 
-app.setAppUserModelId('com.siphon.desktop');
+app.setName('Siphon');
+app.setAppUserModelId('Siphon');
 
 const isDev = !app.isPackaged && Boolean(process.env.VITE_DEV_SERVER_URL || process.env.SIPHON_DEV);
 const DEV_URL = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5173';

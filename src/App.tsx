@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  ArrowUpRight,
   CheckCircle,
   ClipboardText,
   DownloadSimple,
   GearSix,
+  GitBranch,
   MagnifyingGlass,
   MusicNotes,
   PictureInPicture,
+  PlugsConnected,
   Sliders,
   Stack,
   StopCircle,
@@ -46,6 +49,7 @@ export const App: React.FC = () => {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
   const [bridgeConnected, setBridgeConnected] = useState(false);
+  const [webHeroDismissed, setWebHeroDismissed] = useState(false);
 
   const [intakeOptions, setIntakeOptions] = useState<DownloadOptions>({
     ...DEFAULT_PRESETS[0].options,
@@ -467,9 +471,93 @@ export const App: React.FC = () => {
               onToast={showToast}
             />
           ) : (
-            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 flex flex-col overflow-y-auto md:overflow-hidden">
+              {/* Public Web Companion & OSS Welcome Deck (Web Mode only, hidden in Desktop App) */}
+              {!isDesktop && !bridgeConnected && !webHeroDismissed && (
+                <div className="px-4 md:px-6 pt-4 shrink-0">
+                  <div className="bezel-outer">
+                    <div className="bezel-inner px-5 py-4 space-y-3.5 relative">
+                      <button
+                        type="button"
+                        onClick={() => setWebHeroDismissed(true)}
+                        title="Hide intro card"
+                        className="absolute top-3.5 right-3.5 w-6 h-6 rounded-md hover:bg-white/[0.07] text-[#6D6A64] hover:text-[#F2F0EC] flex items-center justify-center transition-colors"
+                      >
+                        <X size={12} />
+                      </button>
+
+                      <div className="flex flex-wrap items-center gap-2 pr-6">
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[9.5px] uppercase tracking-[0.14em] px-2 py-0.5 rounded bg-[#FF541F]/14 border border-[#FF541F]/35 text-[#FF8C66]">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#FF541F]" />
+                          Open Source · MIT
+                        </span>
+                        <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-[#7C7973]">
+                          Windows Desktop Deck + Web Companion
+                        </span>
+                      </div>
+
+                      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                        <div className="space-y-1 max-w-2xl">
+                          <h1 className="font-display text-[19px] sm:text-[22px] font-bold tracking-[-0.02em] text-[#F2F0EC] leading-tight">
+                            3-tier video &amp; audio capture deck.
+                          </h1>
+                          <p className="text-[12.5px] text-[#9E9B94] leading-relaxed">
+                            Grab direct <span className="font-mono text-[11.5px] text-[#C5C2BA]">.mp4/.mp3/.m3u8</span> links right in this browser, pair with Siphon Desktop for X, TikTok, YouTube, Spotify, clip trims &amp; video/WAV splits, or fork and contribute on GitHub.
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <a
+                            href="https://github.com/iice257/siphon"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="h-8.5 px-3.5 rounded-full bg-[#FF541F] hover:bg-[#FF6838] text-[12px] font-semibold text-[#0A0807] inline-flex items-center gap-1.5 transition-all shadow-[0_6px_20px_-6px_rgba(255,84,31,0.6)]"
+                          >
+                            <GitBranch size={13} weight="bold" />
+                            <span>Get on GitHub</span>
+                            <ArrowUpRight size={12} weight="bold" />
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => setBridgeModalOpen(true)}
+                            className="h-8.5 px-3.5 rounded-full milled-key text-[12px] font-medium text-[#E2DFD9] hover:text-white inline-flex items-center gap-1.5 transition-all"
+                          >
+                            <PlugsConnected size={13} />
+                            <span>Pair Desktop Bridge</span>
+                          </button>
+                          <a
+                            href="https://github.com/iice257/siphon/blob/main/CONTRIBUTING.md"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="h-8.5 px-3 rounded-full milled-key text-[11.5px] text-[#A9A69E] hover:text-[#F2F0EC] inline-flex items-center gap-1 transition-all"
+                          >
+                            <span>Contribute</span>
+                            <ArrowUpRight size={11} />
+                          </a>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-white/[0.06] font-mono text-[10.5px]">
+                        <div className="px-2.5 py-1.5 rounded-lg hardware-well flex items-center gap-2">
+                          <span className="text-[#FF7447] shrink-0">01</span>
+                          <span className="text-[#C5C2BA] truncate">Direct streams, yt-dlp &amp; Spotify</span>
+                        </div>
+                        <div className="px-2.5 py-1.5 rounded-lg hardware-well flex items-center gap-2">
+                          <span className="text-[#FF7447] shrink-0">02</span>
+                          <span className="text-[#C5C2BA] truncate">HTML scanner + 1-hop link follower</span>
+                        </div>
+                        <div className="px-2.5 py-1.5 rounded-lg hardware-well flex items-center gap-2">
+                          <span className="text-[#FF7447] shrink-0">03</span>
+                          <span className="text-[#C5C2BA] truncate">Hidden Chromium stream sniffer</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Top Intake Well & Staging Drawer */}
-              <div className="px-6 pt-5 pb-4 space-y-3.5 shrink-0">
+              <div className="px-4 md:px-6 pt-5 pb-4 space-y-3.5 shrink-0">
                 <CommandIntake
                   value={intakeText}
                   onValueChange={setIntakeText}

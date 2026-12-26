@@ -1,9 +1,27 @@
 {
   "name": "siphon",
+  "productName": "Siphon",
   "version": "1.0.0",
   "description": "Universal 3-tier desktop video & audio downloader with Full Workspace, Mini Drop-Box, and Quick-Grab Tray modes.",
   "author": "Kingsley Aremu",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/iice257/siphon.git"
+  },
+  "bugs": {
+    "url": "https://github.com/iice257/siphon/issues"
+  },
+  "keywords": [
+    "video-downloader",
+    "audio-extractor",
+    "yt-dlp",
+    "ffmpeg",
+    "electron",
+    "windows",
+    "spotify",
+    "desktop-app"
+  ],
   "main": "dist-electron/electron/main/index.js",
   "scripts": {
     "dev": "vite",
@@ -21,8 +39,6 @@
     "smoke:win": "powershell -ExecutionPolicy Bypass -File scripts/smoke-packaged.ps1"
   },
   "dependencies": {
-    "@fontsource-variable/geist": "^5.2.5",
-    "@fontsource-variable/geist-mono": "^5.2.5",
     "@fontsource-variable/jetbrains-mono": "^6.0.0",
     "@fontsource-variable/space-grotesk": "^6.0.0",
     "@fontsource-variable/syne": "^6.0.0",
