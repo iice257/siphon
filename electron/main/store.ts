@@ -17,7 +17,9 @@ import type {
 import {
   DEFAULT_PRESETS,
   canonicalizeUrl,
+  classifyPlatform,
   extractUrlsFromText,
+  isFastQuickGrabUrl,
 } from '../../shared/urlUtils';
 import { checkBinaryHealth } from './binaries';
 import { DownloadExecutor } from './downloader';
@@ -421,6 +423,54 @@ export class EngineStore {
     }
 
     const opts = this.getActivePresetOptions(req.options);
+
+    // Fast-path: when every pasted URL is an unambiguous direct file or single-video watch URL,
+    // enqueue immediately without paying a redundant full pre-probe subprocess spawn.
+    const fastMatches = urls.map((u) => ({ url: u, info: isFastQuickGrabUrl(u) }));
+    if (fastMatches.every((m) => m.info.fast)) {
+      const enqueued = this.enqueueItems(
+        fastMatches.map(({ url, info }, idx) => {
+          const smartOpts: DownloadOptions = { ...opts };
+          if (info.isAudioOnly && smartOpts.outputMode === 'video+audio' && !req.options?.outputMode) {
+            smartOpts.outputMode = 'audio-only';
+          }
+          const isDirect = info.kind === 'direct';
+          return {
+            item: {
+              id: `fast_${Date.now()}_${idx}`,
+              sourceUrl: url,
+              downloadUrl: url,
+              canonicalUrl: canonicalizeUrl(url),
+              title: info.suggestedTitle,
+              platform: classifyPlatform(url),
+              tier: isDirect ? 'tier1-direct' : 'tier1-ytdlp',
+              discoveredVia: 'quickgrab-fastpath',
+              formats: [],
+              availableHeights: [],
+              isDirectStream: isDirect,
+              isHlsOrDash: false,
+              isAudioOnly: info.isAudioOnly,
+            },
+            options: smartOpts,
+          };
+        })
+      );
+
+      this.activeProbe = null;
+      this.emitNow();
+
+      if (enqueued.length > 0) {
+        this.callbacks.onNotify?.(
+          'Siphoning Started',
+          enqueued.length === 1
+            ? `${enqueued[0].title} (${opts.outputMode})`
+            : `Queued ${enqueued.length} videos (${opts.outputMode})`
+        );
+      }
+
+      return { queuedCount: enqueued.length, openedPicker: false };
+    }
+
     const batch = await this.inspectInput(req.input, opts.extractionDepth);
 
     if (batch.status === 'canceled') {
