@@ -61,9 +61,16 @@ export function isDesktopRuntime(): boolean {
  * - When paired with a running Siphon Desktop Bridge (url + bearer token), proxies live snapshots & commands.
  * - When unpaired, offers direct-link inspection & browser download fallback + desktop installer guidance.
  */
-class WebCompanionClient implements SiphonBridgeApi {
+export class WebCompanionClient implements SiphonBridgeApi {
   private listeners = new Set<(snap: EngineSnapshot) => void>();
-  private pollTimer: number | null = null;
+  private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private pollInFlight = false;
+  private pollAbort: AbortController | null = null;
+  private pollingActive = false;
+  private lastEtag: string | null = null;
+  private visibilityHandler: (() => void) | null = null;
+  private readonly pollIntervalMs = 1200;
+  private readonly pollTimeoutMs = 5000;
   private bridgeCfg: BridgeConnectionConfig = loadBridgeConfig();
   private snapshot: EngineSnapshot;
 
@@ -110,12 +117,18 @@ class WebCompanionClient implements SiphonBridgeApi {
 
   public async connectBridge(url: string, token: string): Promise<{ ok: boolean; error?: string }> {
     const cleanUrl = url.replace(/\/+$/, '');
+    this.stopPollingInternal();
     this.bridgeCfg = { url: cleanUrl, token: token.trim(), connected: false };
     saveBridgeConfig({ url: cleanUrl, token: token.trim() });
 
     try {
+      const timeoutSignal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(this.pollTimeoutMs)
+          : undefined;
       const res = await fetch(`${cleanUrl}/api/snapshot`, {
         headers: { Authorization: `Bearer ${token.trim()}` },
+        signal: timeoutSignal,
       });
       if (!res.ok) {
         const err = `Bridge rejected connection (HTTP ${res.status})`;
@@ -123,6 +136,7 @@ class WebCompanionClient implements SiphonBridgeApi {
         return { ok: false, error: err };
       }
       const remoteSnap = (await res.json()) as EngineSnapshot;
+      this.lastEtag = res.headers.get('etag') || res.headers.get('ETag') || null;
       this.bridgeCfg.connected = true;
       this.bridgeCfg.lastError = undefined;
       this.snapshot = remoteSnap;
@@ -136,31 +150,117 @@ class WebCompanionClient implements SiphonBridgeApi {
     }
   }
 
-  public disconnectBridge(): void {
-    this.bridgeCfg.connected = false;
+  private stopPollingInternal(): void {
+    this.pollingActive = false;
+    this.lastEtag = null;
     if (this.pollTimer !== null) {
-      window.clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
+    if (this.pollAbort) {
+      this.pollAbort.abort();
+      this.pollAbort = null;
+    }
+    if (typeof document !== 'undefined' && this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+  }
+
+  public disconnectBridge(): void {
+    this.bridgeCfg.connected = false;
+    this.stopPollingInternal();
     this.emit();
   }
 
   private startPolling(): void {
-    if (this.pollTimer !== null) return;
-    this.pollTimer = window.setInterval(async () => {
-      if (!this.bridgeCfg.connected) return;
-      try {
-        const res = await fetch(`${this.bridgeCfg.url}/api/snapshot`, {
-          headers: { Authorization: `Bearer ${this.bridgeCfg.token}` },
-        });
-        if (res.ok) {
-          this.snapshot = (await res.json()) as EngineSnapshot;
-          this.emit();
+    if (this.pollingActive) return;
+    this.pollingActive = true;
+
+    if (typeof document !== 'undefined' && !this.visibilityHandler) {
+      this.visibilityHandler = () => {
+        if (!this.pollingActive || !this.bridgeCfg.connected) return;
+        if (document.hidden) {
+          if (this.pollTimer !== null) {
+            clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+          }
+        } else {
+          if (this.pollTimer !== null) {
+            clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+          }
+          void this.runPollTick();
         }
-      } catch {
-        // Keep last snapshot on transient hiccup
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
+    }
+
+    this.scheduleNextPoll();
+  }
+
+  private scheduleNextPoll(): void {
+    if (!this.pollingActive || !this.bridgeCfg.connected) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (this.pollTimer !== null) return;
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      void this.runPollTick();
+    }, this.pollIntervalMs);
+  }
+
+  private async runPollTick(): Promise<void> {
+    if (!this.pollingActive || !this.bridgeCfg.connected) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (this.pollInFlight) return;
+
+    this.pollInFlight = true;
+    const ctrl = new AbortController();
+    this.pollAbort = ctrl;
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
+
+    let signal: AbortSignal = ctrl.signal;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      const timeoutSig = AbortSignal.timeout(this.pollTimeoutMs);
+      if (typeof AbortSignal.any === 'function') {
+        signal = AbortSignal.any([ctrl.signal, timeoutSig]);
+      } else {
+        timeoutSig.addEventListener('abort', () => ctrl.abort(timeoutSig.reason), { once: true });
       }
-    }, 1200);
+    } else {
+      fallbackTimer = setTimeout(() => ctrl.abort(), this.pollTimeoutMs);
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${this.bridgeCfg.token}`,
+      };
+      if (this.lastEtag) {
+        headers['If-None-Match'] = this.lastEtag;
+      }
+
+      const res = await fetch(`${this.bridgeCfg.url}/api/snapshot`, {
+        headers,
+        signal,
+      });
+
+      if (res.status === 304) {
+        const nextEtag = res.headers.get('etag') || res.headers.get('ETag');
+        if (nextEtag) this.lastEtag = nextEtag;
+      } else if (res.ok) {
+        const nextEtag = res.headers.get('etag') || res.headers.get('ETag');
+        if (nextEtag) this.lastEtag = nextEtag;
+        this.snapshot = (await res.json()) as EngineSnapshot;
+        this.emit();
+      }
+    } catch {
+      // Keep last snapshot on transient hiccup or 5s timeout
+    } finally {
+      if (fallbackTimer !== null) clearTimeout(fallbackTimer);
+      if (this.pollAbort === ctrl) this.pollAbort = null;
+      this.pollInFlight = false;
+      this.scheduleNextPoll();
+    }
   }
 
   private emit(): void {
@@ -295,11 +395,27 @@ class WebCompanionClient implements SiphonBridgeApi {
   }
 
   async enqueueItems(items: EnqueueItemRequest[]): Promise<DownloadJob[]> {
+    if (items.length === 0) return [];
     if (this.bridgeCfg.connected) {
-      for (const req of items) {
-        await this.quickGrab({ input: req.item.downloadUrl, options: req.options });
+      const res = await fetch(`${this.bridgeCfg.url}/api/enqueue`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.bridgeCfg.token}`,
+        },
+        body: JSON.stringify(items),
+      });
+      if (res.status === 404) {
+        // Clean fallback for older Siphon desktop bridge builds without batch /api/enqueue
+        for (const req of items) {
+          await this.quickGrab({ input: req.item.downloadUrl, options: req.options });
+        }
+        return [];
       }
-      return [];
+      if (!res.ok) {
+        throw new Error(`Bridge enqueue failed (HTTP ${res.status})`);
+      }
+      return (await res.json()) as DownloadJob[];
     }
     for (const req of items) {
       window.open(req.item.downloadUrl, '_blank', 'noopener,noreferrer');

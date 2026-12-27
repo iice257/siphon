@@ -30,6 +30,18 @@ interface PersistedState {
   jobs: DownloadJob[];
 }
 
+const ACTIVE_JOB_STATUSES = new Set<string>([
+  'queued',
+  'resolving',
+  'downloading',
+  'muxing',
+  'splitting',
+]);
+
+const RETRYABLE_FS_CODES = new Set<string>(['EPERM', 'EBUSY', 'EACCES']);
+const PERSIST_RENAME_MAX_ATTEMPTS = 6;
+const PERSIST_RENAME_BASE_DELAY_MS = 25;
+
 export interface EngineCallbacks {
   onSnapshot: (snapshot: EngineSnapshot) => void;
   onNotify?: (title: string, body: string, filePathToOpen?: string) => void;
@@ -85,9 +97,16 @@ export class EngineStore {
   private executor: DownloadExecutor;
   private callbacks: EngineCallbacks;
   private persistTimer: NodeJS.Timeout | null = null;
+  private persistInFlight: Promise<void> | null = null;
+  private persistPending = false;
+  private persistSeq = 0;
+  private stateDirEnsured = false;
   private emitTimer: NodeJS.Timeout | null = null;
   private dirtyEmit = false;
   private isShutDown = false;
+  private revision = 1;
+  private cachedActiveCount = 0;
+  private activeCountRevision = -1;
 
   constructor(opts: {
     stateFilePath: string;
@@ -191,26 +210,112 @@ export class EngineStore {
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
-      this.persistNow();
+      void this.enqueuePersist();
     }, 350);
   }
 
-  private persistNow(): void {
+  public flushPersist(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    return this.enqueuePersist();
+  }
+
+  private enqueuePersist(): Promise<void> {
+    this.persistPending = true;
+    if (!this.persistInFlight) {
+      this.persistInFlight = this.drainPersistQueue().finally(() => {
+        this.persistInFlight = null;
+      });
+    }
+    return this.persistInFlight;
+  }
+
+  private async drainPersistQueue(): Promise<void> {
+    while (this.persistPending) {
+      this.persistPending = false;
+      await this.writeStateFileAsync();
+    }
+  }
+
+  private async writeStateFileAsync(): Promise<void> {
+    const tmp = `${this.stateFilePath}.${process.pid}.${++this.persistSeq}.tmp`;
+    let renamed = false;
     try {
-      fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true });
+      if (!this.stateDirEnsured) {
+        await fs.promises.mkdir(path.dirname(this.stateFilePath), { recursive: true });
+        this.stateDirEnsured = true;
+      }
       const payload: PersistedState = {
         settings: this.settings,
         jobs: this.jobs.slice(0, 150),
       };
-      const tmp = `${this.stateFilePath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-      fs.renameSync(tmp, this.stateFilePath);
+      await fs.promises.writeFile(tmp, JSON.stringify(payload), 'utf8');
+
+      for (let attempt = 0; attempt < PERSIST_RENAME_MAX_ATTEMPTS; attempt++) {
+        try {
+          await fs.promises.rename(tmp, this.stateFilePath);
+          renamed = true;
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (
+            code &&
+            RETRYABLE_FS_CODES.has(code) &&
+            attempt < PERSIST_RENAME_MAX_ATTEMPTS - 1
+          ) {
+            const delayMs = PERSIST_RENAME_BASE_DELAY_MS * (1 << attempt);
+            await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          throw err;
+        }
+      }
     } catch {
-      // Ignore transient disk write errors
+      // Ignore transient disk write errors after retries
+    } finally {
+      if (!renamed) {
+        await fs.promises.unlink(tmp).catch(() => {});
+      }
+    }
+  }
+
+  public flushSync(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.persistPending = false;
+    const tmp = `${this.stateFilePath}.${process.pid}.${++this.persistSeq}.tmp`;
+    let renamed = false;
+    try {
+      if (!this.stateDirEnsured) {
+        fs.mkdirSync(path.dirname(this.stateFilePath), { recursive: true });
+        this.stateDirEnsured = true;
+      }
+      const payload: PersistedState = {
+        settings: this.settings,
+        jobs: this.jobs.slice(0, 150),
+      };
+      fs.writeFileSync(tmp, JSON.stringify(payload), 'utf8');
+      fs.renameSync(tmp, this.stateFilePath);
+      renamed = true;
+    } catch {
+      // Ignore transient disk write errors during shutdown
+    } finally {
+      if (!renamed) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
   private scheduleEmit(): void {
+    this.revision++;
     this.dirtyEmit = true;
     if (this.emitTimer) return;
     this.emitTimer = setTimeout(() => {
@@ -223,12 +328,21 @@ export class EngineStore {
   }
 
   public emitNow(): void {
+    this.revision++;
     this.dirtyEmit = false;
     if (this.emitTimer) {
       clearTimeout(this.emitTimer);
       this.emitTimer = null;
     }
     this.callbacks.onSnapshot(this.getSnapshot());
+  }
+
+  public getVersion(): string {
+    return this.version;
+  }
+
+  public getRevision(): number {
+    return this.revision;
   }
 
   public getSnapshot(): EngineSnapshot {
@@ -639,15 +753,34 @@ export class EngineStore {
   }
 
   public getActiveCount(): number {
-    return this.jobs.filter((j) =>
-      ['queued', 'resolving', 'downloading', 'muxing', 'splitting'].includes(j.status)
-    ).length;
+    if (this.activeCountRevision !== this.revision) {
+      let count = 0;
+      for (let i = 0; i < this.jobs.length; i++) {
+        if (ACTIVE_JOB_STATUSES.has(this.jobs[i].status)) {
+          count++;
+        }
+      }
+      this.cachedActiveCount = count;
+      this.activeCountRevision = this.revision;
+    }
+    return this.cachedActiveCount;
   }
 
   public async shutdown(): Promise<void> {
     this.isShutDown = true;
     if (this.probeAbort) this.probeAbort.abort();
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.emitTimer) {
+      clearTimeout(this.emitTimer);
+      this.emitTimer = null;
+    }
     await this.executor.cancelAll();
-    this.persistNow();
+    if (this.persistInFlight) {
+      await this.persistInFlight.catch(() => {});
+    }
+    this.flushSync();
   }
 }
