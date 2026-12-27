@@ -25,7 +25,16 @@ foreach ($f in $AllExes) {
 }
 
 Write-Host "[smoke] 2. Checking bundled resources/bin inside win-unpacked..."
-foreach ($bin in @("yt-dlp.exe", "ffmpeg.exe", "ffprobe.exe")) {
+$YtDlpOnedir = Join-Path $ReleaseDir "win-unpacked\resources\bin\yt-dlp\yt-dlp.exe"
+$YtDlpOnefile = Join-Path $ReleaseDir "win-unpacked\resources\bin\yt-dlp.exe"
+if (Test-Path $YtDlpOnedir) {
+  Write-Host "  OK: resources\bin\yt-dlp\yt-dlp.exe ($([math]::Round((Get-Item $YtDlpOnedir).Length/1MB, 1)) MB, --onedir)"
+} elseif (Test-Path $YtDlpOnefile) {
+  Write-Host "  OK: resources\bin\yt-dlp.exe ($([math]::Round((Get-Item $YtDlpOnefile).Length/1MB, 1)) MB, --onefile fallback)"
+} else {
+  throw "Missing bundled yt-dlp binary (checked resources\bin\yt-dlp\yt-dlp.exe and resources\bin\yt-dlp.exe)"
+}
+foreach ($bin in @("ffmpeg.exe", "ffprobe.exe")) {
   $p = Join-Path $ReleaseDir "win-unpacked\resources\bin\$bin"
   if (-not (Test-Path $p)) { throw "Missing bundled binary: $p" }
   Write-Host "  OK: resources\bin\$bin ($([math]::Round((Get-Item $p).Length/1MB, 1)) MB)"
