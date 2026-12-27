@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
-import * as cheerio from 'cheerio';
 import type {
   AppSettings,
   ExtractionDepth,
@@ -634,8 +633,13 @@ function resolveAbsUrl(maybeRelative: string | undefined, baseUrl: string): stri
   }
 }
 
+let cheerioMod: typeof import('cheerio') | null = null;
+function getCheerio(): typeof import('cheerio') {
+  return (cheerioMod ??= require('cheerio') as typeof import('cheerio'));
+}
+
 export function parseHtmlForMedia(html: string, baseUrl: string): ParsedPageMedia {
-  const $ = cheerio.load(html);
+  const $ = getCheerio().load(html);
   const pageTitle = (
     $('meta[property="og:title"]').attr('content') ||
     $('meta[name="twitter:title"]').attr('content') ||

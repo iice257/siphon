@@ -97,6 +97,7 @@ function loadSurface(win: BrowserWindow, hashRoute?: string): void {
 }
 
 function broadcastSnapshot(snapshot: EngineSnapshot): void {
+  if (isQuitting) return;
   if (workspaceWin && !workspaceWin.isDestroyed()) {
     workspaceWin.webContents.send('siphon:snapshot', snapshot);
   }
@@ -414,7 +415,7 @@ function syncClipboardWatcher(): void {
 }
 
 function refreshTrayMenu(): void {
-  if (!tray) return;
+  if (!tray || tray.isDestroyed()) return;
   const settings = engine.getSettings();
   const activeCount = engine.getActiveCount();
   const miniVisible = Boolean(miniWin && !miniWin.isDestroyed() && miniWin.isVisible());
@@ -671,7 +672,7 @@ app.on('second-instance', () => {
   showWorkspaceWindow();
 });
 
-app.whenReady().then(async () => {
+app.whenReady().then(() => {
   setUserBinOverrideDir(path.join(app.getPath('userData'), 'bin'));
   const statePath = path.join(app.getPath('userData'), 'siphon-state.json');
   const defaultDl = path.join(app.getPath('downloads'), 'Siphon');
@@ -691,12 +692,16 @@ app.whenReady().then(async () => {
   bridge = new LocalBridgeServer(engine);
   wireIpcHandlers();
 
-  await engine.init();
+  // Create download directory synchronously (fast) and open UI/bridge immediately;
+  // binary version probing runs asynchronously in the background and emits live health updates.
+  engine.ensureDownloadDir();
   createTray();
   createWorkspaceWindow();
   registerConfiguredHotkey();
   syncClipboardWatcher();
   bridge.syncWithSettings();
+
+  void engine.init().catch(() => {});
 });
 
 app.on('window-all-closed', () => {

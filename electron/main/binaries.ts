@@ -32,18 +32,81 @@ function getBundledBinDir(): string | null {
   return null;
 }
 
-async function findInPath(exeName: string): Promise<string | null> {
+export interface FindInPathOptions {
+  pathEnv?: string;
+  pathExt?: string;
+  platform?: NodeJS.Platform;
+}
+
+function isRegularFile(filePath: string, checkExecutable: boolean): boolean {
   try {
-    const cmd = process.platform === 'win32' ? 'where.exe' : 'which';
-    const { stdout } = await execFileAsync(cmd, [exeName], { timeout: 3000, windowsHide: true });
-    const first = stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .find((s) => s.length > 0 && fs.existsSync(s));
-    return first ?? null;
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (checkExecutable) {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
   } catch {
+    return false;
+  }
+}
+
+export function findInPath(exeName: string, opts?: FindInPathOptions): string | null {
+  const trimmed = exeName.trim();
+  if (!trimmed) return null;
+
+  const platform = opts?.platform ?? process.platform;
+  const isWin = platform === 'win32';
+  const pathLib = isWin ? path.win32 : path.posix;
+  const pathEnv =
+    opts?.pathEnv !== undefined
+      ? opts.pathEnv
+      : isWin
+        ? process.env.PATH ?? process.env.Path ?? process.env.path ?? ''
+        : process.env.PATH ?? '';
+
+  const winExts = isWin
+    ? (opts?.pathExt ?? process.env.PATHEXT ?? process.env.Pathext ?? '.COM;.EXE;.BAT;.CMD')
+        .split(';')
+        .map((ext) => ext.trim().toLowerCase())
+        .filter((ext) => ext.length > 0)
+        .map((ext) => (ext.startsWith('.') ? ext : `.${ext}`))
+    : [];
+
+  const lowerName = trimmed.toLowerCase();
+  const hasWinExt = isWin && winExts.some((ext) => lowerName.endsWith(ext.toLowerCase()));
+  const candidateNames = isWin
+    ? hasWinExt
+      ? [trimmed]
+      : [...winExts.map((ext) => `${trimmed}${ext}`), trimmed]
+    : [trimmed];
+
+  // Handle explicit path separators directly without scanning PATH
+  if (trimmed.includes('/') || (isWin && trimmed.includes('\\'))) {
+    for (const candidate of candidateNames) {
+      if (isRegularFile(candidate, !isWin)) return candidate;
+    }
     return null;
   }
+
+  if (!pathEnv) return null;
+
+  const delimiter = isWin ? ';' : ':';
+  const dirs = pathEnv.split(delimiter);
+
+  for (const rawDir of dirs) {
+    const dir = rawDir.trim().replace(/^"+|"+$/g, '');
+    if (!dir) continue;
+
+    for (const name of candidateNames) {
+      const candidate = pathLib.join(dir, name);
+      if (isRegularFile(candidate, !isWin)) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
 }
 
 let userOverrideBinDir: string | null = null;
@@ -110,7 +173,7 @@ export async function resolveBinary(name: 'yt-dlp' | 'ffmpeg' | 'ffprobe'): Prom
   }
 
   // 3. System PATH fallback
-  const sysPath = await findInPath(filename);
+  const sysPath = findInPath(filename);
   if (sysPath) {
     return { path: sysPath, bundled: false, exists: true };
   }
@@ -121,7 +184,7 @@ export async function resolveBinary(name: 'yt-dlp' | 'ffmpeg' | 'ffprobe'): Prom
 async function probeVersion(binPath: string, args: string[]): Promise<string> {
   try {
     const { stdout } = await execFileAsync(binPath, args, {
-      timeout: 8000,
+      timeout: 15000,
       windowsHide: true,
     });
     const firstLine = stdout.split(/\r?\n/)[0]?.trim() || 'unknown';
