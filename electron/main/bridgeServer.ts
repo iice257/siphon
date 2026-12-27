@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import zlib from 'node:zlib';
 import type { DownloadOptions, EnqueueItemRequest, ExtractionDepth } from '../../shared/types';
 import type { EngineStore } from './store';
@@ -79,10 +81,11 @@ export class LocalBridgeServer {
 
   private start(port: number): void {
     const server = http.createServer(async (req, res) => {
-      // Allow browser Vercel companion & localhost dev to connect
+      // Allow browser Vercel companion & localhost dev to connect (including Chromium PNA)
       res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Private-Network', 'true');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, If-None-Match');
-      res.setHeader('Access-Control-Expose-Headers', 'ETag');
+      res.setHeader('Access-Control-Expose-Headers', 'ETag, Content-Disposition');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
 
       if (req.method === 'OPTIONS') {
@@ -120,15 +123,64 @@ export class LocalBridgeServer {
         return;
       }
 
-      // All other routes require the Siphon pairing token
+      // All other routes require the Siphon pairing token (Bearer header or ?token= for direct file downloads)
       const token = this.engine.getSettings().bridgeToken;
       const auth = req.headers.authorization || '';
-      if (!token || auth !== `Bearer ${token}`) {
+      const queryToken = url.searchParams.get('token') || '';
+      const isFileRoute = url.pathname.startsWith('/api/file/') && req.method === 'GET';
+      const authorized =
+        Boolean(token) && (auth === `Bearer ${token}` || (isFileRoute && queryToken === token));
+      if (!authorized) {
         sendJson(401, { error: 'Invalid or missing Siphon bridge token.' });
         return;
       }
 
       try {
+        if (isFileRoute) {
+          const jobId = decodeURIComponent(url.pathname.slice('/api/file/'.length));
+          const fileIndex = Math.max(0, Number(url.searchParams.get('index') || '0') || 0);
+          const job = this.engine.getJobById(jobId);
+          const filePath = job?.outputPaths?.[fileIndex] || (fileIndex === 0 ? job?.primaryFilePath : undefined);
+          if (!job || !filePath || !fs.existsSync(filePath)) {
+            sendJson(404, { error: 'File not found on desktop.' });
+            return;
+          }
+          const stat = fs.statSync(filePath);
+          const filename = path.basename(filePath).replace(/["\r\n]/g, '');
+          const encodedName = encodeURIComponent(filename);
+          const rangeHeader = req.headers.range;
+          if (rangeHeader) {
+            const m = /bytes=(\d+)-(\d*)/.exec(rangeHeader);
+            if (m) {
+              const start = Number(m[1]);
+              const end = m[2] ? Math.min(stat.size - 1, Number(m[2])) : stat.size - 1;
+              if (start <= end && start < stat.size) {
+                res.writeHead(206, {
+                  'Content-Type': 'application/octet-stream',
+                  'Content-Length': String(end - start + 1),
+                  'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+                  'Accept-Ranges': 'bytes',
+                  'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodedName}`,
+                });
+                const stream = fs.createReadStream(filePath, { start, end });
+                stream.pipe(res);
+                req.on('close', () => stream.destroy());
+                return;
+              }
+            }
+          }
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(stat.size),
+            'Accept-Ranges': 'bytes',
+            'Content-Disposition': `attachment; filename="${filename}"; filename*=UTF-8''${encodedName}`,
+          });
+          const stream = fs.createReadStream(filePath);
+          stream.pipe(res);
+          req.on('close', () => stream.destroy());
+          return;
+        }
+
         if (url.pathname === '/api/snapshot' && req.method === 'GET') {
           const rev = this.engine.getRevision();
           const etag = `"rev-${rev}"`;
@@ -276,6 +328,27 @@ export class LocalBridgeServer {
         if (url.pathname.startsWith('/api/cancel/') && req.method === 'POST') {
           const id = decodeURIComponent(url.pathname.slice('/api/cancel/'.length));
           await this.engine.cancelJob(id);
+          sendJson(200, { ok: true });
+          return;
+        }
+
+        if (url.pathname.startsWith('/api/retry/') && req.method === 'POST') {
+          const id = decodeURIComponent(url.pathname.slice('/api/retry/'.length));
+          const body = (await readBody()) as { overrideOptions?: Partial<DownloadOptions> };
+          this.engine.retryJob(id, body?.overrideOptions);
+          sendJson(200, { ok: true });
+          return;
+        }
+
+        if (url.pathname.startsWith('/api/remove/') && req.method === 'POST') {
+          const id = decodeURIComponent(url.pathname.slice('/api/remove/'.length));
+          this.engine.removeJob(id);
+          sendJson(200, { ok: true });
+          return;
+        }
+
+        if (url.pathname === '/api/clear-finished' && req.method === 'POST') {
+          this.engine.clearFinishedJobs();
           sendJson(200, { ok: true });
           return;
         }

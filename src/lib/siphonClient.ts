@@ -8,6 +8,7 @@ import type {
   JobProgressDelta,
   ProbeBatch,
   QuickGrabRequest,
+  RemoteTunnelState,
   SiphonBridgeApi,
   WindowSurface,
 } from '@shared/types';
@@ -89,6 +90,52 @@ export function applyJobProgressDeltas(
   return changed ? { ...snapshot, jobs: nextJobs } : snapshot;
 }
 
+export function parseMagicPairInput(rawUrl: string): { url: string; token?: string } {
+  const trimmed = rawUrl.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const bridgeParam = parsed.searchParams.get('bridge');
+    const tokenParam = parsed.searchParams.get('token');
+    if (bridgeParam) {
+      return {
+        url: bridgeParam.trim().replace(/\/+$/, ''),
+        token: tokenParam?.trim() || undefined,
+      };
+    }
+  } catch {
+    // plain URL or incomplete input
+  }
+  return { url: trimmed.replace(/\/+$/, '') };
+}
+
+function formatBridgeConnectionError(cleanUrl: string, rawErr: unknown): string {
+  const msg = rawErr instanceof Error ? rawErr.message : String(rawErr || '');
+  const isHttpsPage = typeof window !== 'undefined' && window.location.protocol === 'https:';
+  const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(cleanUrl);
+  const isHttpTarget = /^http:\/\//i.test(cleanUrl);
+  const isMobileOrTablet =
+    typeof navigator !== 'undefined' &&
+    (/iPad|iPhone|iPod|Android/i.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1));
+
+  if (/abort|timeout/i.test(msg)) {
+    return 'Connection timed out. Make sure Siphon Desktop is open and its Remote HTTPS Tunnel is online.';
+  }
+  if (isHttpsPage && isHttpTarget && !isLoopback) {
+    return 'Browsers block plain http:// bridges from https:// (Mixed Content). Start the Remote HTTPS Tunnel in Siphon Desktop Settings and use its https:// link.';
+  }
+  if (isLoopback && isMobileOrTablet) {
+    return '127.0.0.1 only works on the same Windows PC running Siphon. Turn on Remote HTTPS Tunnel in Siphon Desktop Settings and scan its QR code or open the Magic Pair Link on this device.';
+  }
+  if (isLoopback) {
+    return 'Could not reach Siphon on 127.0.0.1. If you are on the same Windows PC, make sure Siphon Desktop is running. From another device (iPad/phone), use the Remote HTTPS Tunnel link in Siphon Settings.';
+  }
+  if (/load failed|failed to fetch|networkerror/i.test(msg)) {
+    return 'Could not reach that bridge URL. Verify the Remote HTTPS Tunnel is running in Siphon Desktop Settings and check the URL.';
+  }
+  return msg || 'Unable to reach Siphon Desktop Bridge';
+}
+
 export class WebCompanionClient implements SiphonBridgeApi {
   private listeners = new Set<(snap: EngineSnapshot) => void>();
   private progressListeners = new Set<(deltas: JobProgressDelta[]) => void>();
@@ -145,22 +192,33 @@ export class WebCompanionClient implements SiphonBridgeApi {
   }
 
   public async connectBridge(url: string, token: string): Promise<{ ok: boolean; error?: string }> {
-    const cleanUrl = url.replace(/\/+$/, '');
+    const parsed = parseMagicPairInput(url);
+    const cleanUrl = parsed.url;
+    const cleanToken = (token.trim() || parsed.token || '').trim();
     this.stopPollingInternal();
-    this.bridgeCfg = { url: cleanUrl, token: token.trim(), connected: false };
-    saveBridgeConfig({ url: cleanUrl, token: token.trim() });
+    this.bridgeCfg = { url: cleanUrl, token: cleanToken, connected: false };
+    saveBridgeConfig({ url: cleanUrl, token: cleanToken });
+
+    if (!cleanUrl || !/^https?:\/\//i.test(cleanUrl)) {
+      const err = 'Enter a valid https:// Remote Tunnel URL (or http://127.0.0.1:47821 on the same PC).';
+      this.bridgeCfg.lastError = err;
+      return { ok: false, error: err };
+    }
 
     try {
       const timeoutSignal =
         typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-          ? AbortSignal.timeout(this.pollTimeoutMs)
+          ? AbortSignal.timeout(8000)
           : undefined;
       const res = await fetch(`${cleanUrl}/api/snapshot`, {
-        headers: { Authorization: `Bearer ${token.trim()}` },
+        headers: { Authorization: `Bearer ${cleanToken}` },
         signal: timeoutSignal,
       });
       if (!res.ok) {
-        const err = `Bridge rejected connection (HTTP ${res.status})`;
+        const err =
+          res.status === 401
+            ? 'Invalid pairing token. Copy the current token or Magic Pair Link from Siphon Desktop Settings.'
+            : `Bridge rejected connection (HTTP ${res.status})`;
         this.bridgeCfg.lastError = err;
         return { ok: false, error: err };
       }
@@ -173,7 +231,7 @@ export class WebCompanionClient implements SiphonBridgeApi {
       this.startPolling();
       return { ok: true };
     } catch (e) {
-      const err = e instanceof Error ? e.message : 'Unable to reach Siphon Desktop Bridge';
+      const err = formatBridgeConnectionError(cleanUrl, e);
       this.bridgeCfg.lastError = err;
       return { ok: false, error: err };
     }
@@ -468,12 +526,35 @@ export class WebCompanionClient implements SiphonBridgeApi {
     }
   }
 
-  async retryJob(): Promise<void> {}
+  async retryJob(jobId: string, overrideOptions?: Partial<DownloadOptions>): Promise<void> {
+    if (this.bridgeCfg.connected) {
+      await fetch(`${this.bridgeCfg.url}/api/retry/${encodeURIComponent(jobId)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${this.bridgeCfg.token}`,
+        },
+        body: JSON.stringify({ overrideOptions }),
+      });
+    }
+  }
   async removeJob(jobId: string): Promise<void> {
+    if (this.bridgeCfg.connected) {
+      await fetch(`${this.bridgeCfg.url}/api/remove/${encodeURIComponent(jobId)}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.bridgeCfg.token}` },
+      });
+    }
     this.snapshot.jobs = this.snapshot.jobs.filter((j) => j.id !== jobId);
     this.emit();
   }
   async clearFinishedJobs(): Promise<void> {
+    if (this.bridgeCfg.connected) {
+      await fetch(`${this.bridgeCfg.url}/api/clear-finished`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${this.bridgeCfg.token}` },
+      });
+    }
     this.snapshot.jobs = [];
     this.emit();
   }
@@ -493,16 +574,44 @@ export class WebCompanionClient implements SiphonBridgeApi {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
   async clearSiphonSessionCookies(): Promise<void> {}
-  async openFile(): Promise<{ ok: boolean; error?: string }> {
-    return { ok: false, error: 'Available in Siphon Desktop' };
+  async openFile(filePath: string): Promise<{ ok: boolean; error?: string }> {
+    if (this.bridgeCfg.connected) {
+      const job = this.snapshot.jobs.find(
+        (j) =>
+          j.primaryFilePath === filePath ||
+          j.audioFilePath === filePath ||
+          j.outputPaths.includes(filePath)
+      );
+      if (job) {
+        const idx = Math.max(0, job.outputPaths.indexOf(filePath));
+        const dlUrl = `${this.bridgeCfg.url}/api/file/${encodeURIComponent(job.id)}?index=${idx}&token=${encodeURIComponent(this.bridgeCfg.token)}`;
+        const a = document.createElement('a');
+        a.href = dlUrl;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        a.download = filePath.split(/[\\/]/).pop() || 'siphon-media';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return { ok: true };
+      }
+    }
+    return { ok: false, error: 'Pair with Siphon Desktop Bridge to save files onto this device.' };
   }
-  async revealInFolder(): Promise<{ ok: boolean; error?: string }> {
+  async revealInFolder(filePath: string): Promise<{ ok: boolean; error?: string }> {
+    if (this.bridgeCfg.connected) {
+      return this.openFile(filePath);
+    }
     return { ok: false, error: 'Available in Siphon Desktop' };
   }
   async openDownloadsFolder(): Promise<void> {}
   async updateYtDlp(): Promise<{ ok: boolean; version?: string; error?: string }> {
     return { ok: false, error: 'Available in Siphon Desktop' };
   }
+  async startRemoteTunnel(): Promise<RemoteTunnelState> {
+    return { status: 'error', error: 'Available in Siphon Desktop' };
+  }
+  async stopRemoteTunnel(): Promise<void> {}
   async copyText(text: string): Promise<void> {
     await navigator.clipboard?.writeText(text).catch(() => {});
   }

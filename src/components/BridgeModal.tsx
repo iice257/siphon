@@ -9,7 +9,7 @@ import {
   WarningCircle,
   X,
 } from '@phosphor-icons/react';
-import { loadBridgeConfig, webCompanionClient } from '@/lib/siphonClient';
+import { loadBridgeConfig, parseMagicPairInput, webCompanionClient } from '@/lib/siphonClient';
 
 interface BridgeModalProps {
   onClose: () => void;
@@ -23,6 +23,16 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({ onClose, onConnectionC
   const [connecting, setConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [connected, setConnected] = useState(webCompanionClient.getBridgeState().connected);
+
+  const handleBridgeUrlChange = (val: string) => {
+    const parsed = parseMagicPairInput(val);
+    if (parsed.token) {
+      setBridgeUrl(parsed.url);
+      setToken(parsed.token);
+    } else {
+      setBridgeUrl(val);
+    }
+  };
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -74,17 +84,25 @@ export const BridgeModal: React.FC<BridgeModalProps> = ({ onClose, onConnectionC
           </div>
 
           <p className="text-[12.5px] text-[#94918A] leading-relaxed">
-            Pair this browser tab with your running Siphon desktop deck to dispatch X, TikTok, Spotify, 1-hop crawled pages, and FFmpeg track splits straight to your PC.
+            Pair this browser tab with your running Siphon desktop deck to dispatch X, TikTok, YouTube, Spotify playlists, 1-hop crawled pages, and FFmpeg track splits — and pull finished files straight to this device.
           </p>
+
+          <div className="p-2.5 rounded-lg bg-white/[0.03] border border-white/[0.07] text-[11.5px] text-[#B6B3AC] leading-relaxed">
+            <span className="font-semibold text-[#F2F0EC]">On iPad, phone, or another device?</span>{' '}
+            <code className="font-mono text-[10.5px] text-[#FF8C66]">127.0.0.1</code> only works on the same PC. Open{' '}
+            <span className="text-[#F2F0EC]">Settings &gt; Remote HTTPS Tunnel</span> inside Siphon Desktop and scan its QR code (or paste the Magic Pair Link below).
+          </div>
 
           <form onSubmit={handleConnect} className="space-y-3 border-t border-white/[0.07] pt-4">
             <div className="space-y-1">
-              <label className="block text-[11.5px] text-[#A9A69E]">Desktop Bridge URL</label>
+              <label className="block text-[11.5px] text-[#A9A69E]">
+                Desktop Bridge URL or Magic Pair Link
+              </label>
               <input
                 type="text"
                 value={bridgeUrl}
-                onChange={(e) => setBridgeUrl(e.target.value)}
-                placeholder="http://127.0.0.1:47821"
+                onChange={(e) => handleBridgeUrlChange(e.target.value)}
+                placeholder="https://...trycloudflare.com or http://127.0.0.1:47821"
                 className="w-full h-9 px-3 rounded-lg hardware-well font-mono text-[12px] text-[#F2F0EC] focus:outline-none focus:border-[#FF541F]/60"
               />
             </div>

@@ -284,7 +284,28 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
-    client.getSnapshot().then((snap) => {
+    const bootstrap = async () => {
+      // Auto-pair when opened via Magic Pair Link (?bridge=...&token=...) from iPad/phone/another device
+      if (!isDesktop && typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const magicBridge = params.get('bridge');
+        const magicToken = params.get('token');
+        if (magicBridge && magicToken) {
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          const pairRes = await webCompanionClient.connectBridge(magicBridge, magicToken);
+          if (mounted) {
+            setBridgeConnected(pairRes.ok);
+            if (pairRes.ok) {
+              showToast('Paired with Siphon Desktop Bridge');
+            } else {
+              setBridgeModalOpen(true);
+              showToast(pairRes.error || 'Could not pair with Desktop Bridge');
+            }
+          }
+        }
+      }
+
+      const snap = await client.getSnapshot();
       if (!mounted) return;
       setSnapshot(snap);
       setBridgeConnected(webCompanionClient.getBridgeState().connected);
@@ -300,7 +321,8 @@ export const App: React.FC = () => {
           downloadSubtitles: snap.settings.downloadSubtitles,
         });
       }
-    });
+    };
+    void bootstrap();
 
     const unsub = client.onSnapshot((nextSnap) => {
       if (mounted) setSnapshot(nextSnap);

@@ -202,6 +202,12 @@ export interface JobProgressDelta {
   totalBytes?: number;
 }
 
+export interface RemoteTunnelState {
+  status: 'off' | 'starting' | 'online' | 'error';
+  url?: string;
+  error?: string;
+}
+
 export interface EngineSnapshot {
   version: string;
   platform: string;
@@ -215,6 +221,7 @@ export interface EngineSnapshot {
   jobs: DownloadJob[];
   clipboardPrompt: ClipboardPrompt | null;
   lastHotkeyStatus?: { ok: boolean; hotkey: string; error?: string };
+  remoteTunnel?: RemoteTunnelState;
 }
 
 export interface InspectRequest {
@@ -256,6 +263,8 @@ export interface SiphonBridgeApi {
   revealInFolder: (filePath: string) => Promise<{ ok: boolean; error?: string }>;
   openDownloadsFolder: () => Promise<void>;
   updateYtDlp: () => Promise<{ ok: boolean; version?: string; error?: string }>;
+  startRemoteTunnel: () => Promise<RemoteTunnelState>;
+  stopRemoteTunnel: () => Promise<void>;
   copyText: (text: string) => Promise<void>;
   readClipboardText: () => Promise<string>;
   dismissClipboardPrompt: () => Promise<void>;

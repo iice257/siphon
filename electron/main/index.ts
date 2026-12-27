@@ -40,6 +40,7 @@ import {
 } from './backgroundUtils';
 import { LocalBridgeServer } from './bridgeServer';
 import { setUserBinOverrideDir, updateYtDlpBinary } from './binaries';
+import { RemoteTunnelManager } from './remoteTunnel';
 import { clearSiphonSession, openSiteLoginWindow, sniffPageForMedia } from './sniffer';
 import { EngineStore } from './store';
 
@@ -61,6 +62,7 @@ let miniWin: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let engine!: EngineStore;
 let bridge!: LocalBridgeServer;
+let remoteTunnel!: RemoteTunnelManager;
 let isQuitting = false;
 let shutdownStarted = false;
 let registeredHotkey: string | null = null;
@@ -606,6 +608,9 @@ function wireIpcHandlers(): void {
     }
     if (patch.bridgeEnabled !== undefined || patch.bridgePort !== undefined) {
       bridge.syncWithSettings();
+      if (!updated.bridgeEnabled) {
+        void remoteTunnel?.stop();
+      }
     }
     return updated;
   });
@@ -676,6 +681,18 @@ function wireIpcHandlers(): void {
       await engine.refreshHealth();
     }
     return res;
+  });
+
+  ipcMain.handle('siphon:startRemoteTunnel', async () => {
+    if (!engine.getSettings().bridgeEnabled) {
+      engine.updateSettings({ bridgeEnabled: true });
+      bridge.syncWithSettings();
+    }
+    return remoteTunnel.start(engine.getSettings().bridgePort);
+  });
+
+  ipcMain.handle('siphon:stopRemoteTunnel', async () => {
+    await remoteTunnel.stop();
   });
 
   ipcMain.handle('siphon:copyText', (_e, text: string) => {
@@ -759,6 +776,9 @@ app.whenReady().then(() => {
   });
 
   bridge = new LocalBridgeServer(engine);
+  remoteTunnel = new RemoteTunnelManager(path.join(app.getPath('userData'), 'bin'), (state) => {
+    engine.setRemoteTunnelState(state);
+  });
   wireIpcHandlers();
 
   // Create download directory synchronously (fast) and open UI/bridge immediately;
@@ -787,6 +807,7 @@ app.on('before-quit', async (e) => {
     e.preventDefault();
     if (clipboardTimer) clearInterval(clipboardTimer);
     globalShortcut.unregisterAll();
+    await remoteTunnel?.stop();
     bridge?.stop();
     await engine?.shutdown();
     tray?.destroy();

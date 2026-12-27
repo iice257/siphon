@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   ArrowsClockwise,
   CheckCircle,
@@ -6,6 +7,8 @@ import {
   FolderOpen,
   Globe,
   Key,
+  LinkSimple,
+  QrCode,
   SignIn,
   Trash,
   WarningCircle,
@@ -58,6 +61,50 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onUpdate, 
   const [hotkeyDraft, setHotkeyDraft] = useState(settings.globalHotkey);
   const [customLoginUrl, setCustomLoginUrl] = useState('');
   const [updatingYtDlp, setUpdatingYtDlp] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+
+  const remoteTunnel = snapshot.remoteTunnel || { status: 'off' as const };
+  const magicPairLink =
+    remoteTunnel.status === 'online' && remoteTunnel.url && settings.bridgeToken
+      ? `https://siphon.kingsleyaremu.com/?bridge=${encodeURIComponent(remoteTunnel.url)}&token=${encodeURIComponent(settings.bridgeToken)}`
+      : null;
+
+  useEffect(() => {
+    let active = true;
+    if (!magicPairLink) {
+      setQrDataUrl(null);
+      return;
+    }
+    QRCode.toDataURL(magicPairLink, {
+      width: 148,
+      margin: 1,
+      color: { dark: '#F2F0EC', light: '#0D0D0F' },
+    })
+      .then((url) => {
+        if (active) setQrDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setQrDataUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [magicPairLink]);
+
+  const handleToggleRemoteTunnel = async () => {
+    if (remoteTunnel.status === 'online' || remoteTunnel.status === 'starting') {
+      await client.stopRemoteTunnel();
+      onToast('Remote HTTPS Tunnel stopped');
+      return;
+    }
+    onToast('Starting secure Cloudflare HTTPS tunnel...');
+    const res = await client.startRemoteTunnel();
+    if (res.status === 'online') {
+      onToast('Remote HTTPS Tunnel online — scan QR or copy Magic Pair Link');
+    } else if (res.error) {
+      onToast(res.error);
+    }
+  };
 
   const applyHotkey = () => {
     onUpdate({ globalHotkey: hotkeyDraft.trim() });
@@ -405,6 +452,100 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ snapshot, onUpdate, 
                   <Copy size={12} />
                   <span>Copy Token</span>
                 </button>
+              </div>
+            )}
+
+            {/* Remote HTTPS Tunnel for iPad / iPhone / Any Device */}
+            {isDesktop && (
+              <div className="py-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <div className="text-[12.5px] font-medium text-[#F2F0EC] flex items-center gap-2">
+                      <QrCode size={14} className="text-[#FF7447]" />
+                      <span>Remote HTTPS Tunnel (iPad / Phone / Any Device)</span>
+                      {remoteTunnel.status === 'online' && (
+                        <span className="font-mono text-[9.5px] uppercase tracking-[0.08em] px-1.5 py-0.5 rounded bg-[#38D399]/15 border border-[#38D399]/35 text-[#6EE7B7]">
+                          Live
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11.5px] text-[#8B8881]">
+                      Creates an encrypted <code className="font-mono text-[10.5px]">https://</code> Cloudflare Quick Tunnel so your iPad or phone can pair with Siphon over Wi-Fi, 5G, or VPN — no port forwarding or account needed.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={remoteTunnel.status === 'starting'}
+                    onClick={handleToggleRemoteTunnel}
+                    className={`h-8 px-3.5 rounded-full text-[11.5px] font-semibold shrink-0 transition-all inline-flex items-center gap-1.5 ${
+                      remoteTunnel.status === 'online'
+                        ? 'bg-[#F04438]/15 hover:bg-[#F04438]/25 border border-[#F04438]/35 text-[#FCA5A5]'
+                        : 'bg-[#FF541F] hover:bg-[#FF6838] text-[#0A0807] disabled:opacity-50'
+                    }`}
+                  >
+                    <Globe size={13} />
+                    <span>
+                      {remoteTunnel.status === 'starting'
+                        ? 'Starting Tunnel...'
+                        : remoteTunnel.status === 'online'
+                          ? 'Stop Remote Tunnel'
+                          : 'Start Remote Tunnel'}
+                    </span>
+                  </button>
+                </div>
+
+                {remoteTunnel.status === 'error' && remoteTunnel.error && (
+                  <div className="p-2.5 rounded-lg bg-[#F04438]/10 border border-[#F04438]/25 text-[11.5px] text-[#FCA5A5] flex items-center gap-2">
+                    <WarningCircle size={14} className="shrink-0" />
+                    <span>{remoteTunnel.error}</span>
+                  </div>
+                )}
+
+                {remoteTunnel.status === 'online' && magicPairLink && (
+                  <div className="p-3 rounded-xl bg-[#0D0D0F] border border-white/[0.08] flex flex-col sm:flex-row items-start sm:items-center gap-4">
+                    {qrDataUrl && (
+                      <div className="p-1.5 rounded-lg bg-[#0D0D0F] border border-white/[0.12] shrink-0">
+                        <img
+                          src={qrDataUrl}
+                          alt="Scan with iPad or phone camera to pair Siphon"
+                          className="w-[128px] h-[128px] block rounded"
+                        />
+                      </div>
+                    )}
+                    <div className="flex-1 min-w-0 space-y-2">
+                      <div className="text-[12px] font-medium text-[#F2F0EC]">
+                        Scan with your iPad / phone camera or open the Magic Pair Link
+                      </div>
+                      <div className="font-mono text-[10.5px] text-[#94918A] break-all px-2.5 py-1.5 rounded-lg hardware-well">
+                        {remoteTunnel.url}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            client.copyText(magicPairLink);
+                            onToast('Magic Pair Link copied — open on iPad or phone to auto-pair');
+                          }}
+                          className="h-7.5 px-3 rounded-lg bg-[#FF541F]/16 hover:bg-[#FF541F]/24 border border-[#FF541F]/40 text-[11px] font-medium text-[#FF8C66] inline-flex items-center gap-1.5"
+                        >
+                          <LinkSimple size={12} />
+                          <span>Copy Magic Pair Link</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            client.copyText(remoteTunnel.url!);
+                            onToast('Remote tunnel URL copied');
+                          }}
+                          className="h-7.5 px-2.5 rounded-lg milled-key text-[11px] text-[#E2DFD9] inline-flex items-center gap-1"
+                        >
+                          <Copy size={12} />
+                          <span>Copy Tunnel URL</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

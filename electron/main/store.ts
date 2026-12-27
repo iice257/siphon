@@ -15,6 +15,7 @@ import type {
   JobStatus,
   ProbeBatch,
   QuickGrabRequest,
+  RemoteTunnelState,
 } from '../../shared/types';
 import {
   DEFAULT_PRESETS,
@@ -155,6 +156,7 @@ export class EngineStore {
   };
   private surfaceState = { workspaceOpen: true, miniOpen: false };
   private lastHotkeyStatus?: { ok: boolean; hotkey: string; error?: string };
+  private remoteTunnel: RemoteTunnelState = { status: 'off' };
 
   private executor: DownloadExecutor;
   private callbacks: EngineCallbacks;
@@ -481,6 +483,15 @@ export class EngineStore {
     return this.revision;
   }
 
+  public getJobById(jobId: string): DownloadJob | undefined {
+    return this.jobsById.get(jobId);
+  }
+
+  public setRemoteTunnelState(state: RemoteTunnelState): void {
+    this.remoteTunnel = { ...state };
+    this.emitNow();
+  }
+
   public getSnapshot(): EngineSnapshot {
     return {
       version: this.version,
@@ -495,6 +506,7 @@ export class EngineStore {
       jobs: this.jobs.map((j) => ({ ...j })),
       clipboardPrompt: this.clipboardPrompt ? { ...this.clipboardPrompt } : null,
       lastHotkeyStatus: this.lastHotkeyStatus ? { ...this.lastHotkeyStatus } : undefined,
+      remoteTunnel: { ...this.remoteTunnel },
     };
   }
 

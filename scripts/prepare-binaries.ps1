@@ -61,9 +61,10 @@ if (-not $YtDlpDest) {
     }
 
     # Verify extracted binary executes cleanly before swapping into resources\bin\yt-dlp
-    $ver = (& $StagedExe --version | Select-Object -First 1)
+    $verOut = & $StagedExe --version 2>&1
+    $ver = (($verOut | Out-String).Trim() -split "`r?`n")[0]
     if ($LASTEXITCODE -ne 0 -or -not $ver) {
-      throw "Extracted yt-dlp (--onedir) failed --version check"
+      throw "Extracted yt-dlp (--onedir) failed --version check (exit=$LASTEXITCODE)"
     }
 
     if (Test-Path $YtDlpOnedirDir) {

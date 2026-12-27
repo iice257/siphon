@@ -121,6 +121,7 @@ describe('Downloader Fast-Path Helpers & Temp Cookie Cleanup', () => {
       embedThumbnail: false,
       downloadSubtitles: false,
       perSiteSubfolder: false,
+      extractionDepth: 'auto' as const,
     };
     expect(buildSeparateFormatSelector(baseOpts)).toBe(
       'bestvideo[height<=1080]/best[height<=1080]/best,bestaudio[ext=m4a]/bestaudio/best'
