@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowUpRight,
@@ -20,15 +20,28 @@ import {
 import type { DownloadOptions, EngineSnapshot } from '@shared/types';
 import { DEFAULT_PRESETS, extractUrlsFromText } from '@shared/urlUtils';
 import { getSiphonClient, isDesktopRuntime, webCompanionClient } from '@/lib/siphonClient';
-import { BridgeModal } from './components/BridgeModal';
 import { CommandIntake } from './components/CommandIntake';
-import { JobInspector } from './components/JobInspector';
-import { MiniDropBox } from './components/MiniDropBox';
-import { PresetsView } from './components/PresetsView';
 import { QueueList } from './components/QueueList';
-import { SettingsView } from './components/SettingsView';
-import { StagingPicker } from './components/StagingPicker';
 import { TitleBar } from './components/TitleBar';
+
+const BridgeModal = lazy(() =>
+  import('./components/BridgeModal').then((m) => ({ default: m.BridgeModal }))
+);
+const JobInspector = lazy(() =>
+  import('./components/JobInspector').then((m) => ({ default: m.JobInspector }))
+);
+const MiniDropBox = lazy(() =>
+  import('./components/MiniDropBox').then((m) => ({ default: m.MiniDropBox }))
+);
+const PresetsView = lazy(() =>
+  import('./components/PresetsView').then((m) => ({ default: m.PresetsView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const StagingPicker = lazy(() =>
+  import('./components/StagingPicker').then((m) => ({ default: m.StagingPicker }))
+);
 
 type NavTab = 'all' | 'active' | 'completed' | 'audio' | 'presets' | 'settings';
 
@@ -194,7 +207,11 @@ export const App: React.FC = () => {
   }
 
   if (isMiniSurface) {
-    return <MiniDropBox snapshot={snapshot} />;
+    return (
+      <Suspense fallback={null}>
+        <MiniDropBox snapshot={snapshot} />
+      </Suspense>
+    );
   }
 
   const isQueueTab = navTab === 'all' || navTab === 'active' || navTab === 'completed' || navTab === 'audio';
@@ -443,33 +460,37 @@ export const App: React.FC = () => {
           </AnimatePresence>
 
           {navTab === 'presets' ? (
-            <PresetsView
-              settings={snapshot.settings}
-              onSelectPreset={(preset) => {
-                client.updateSettings({ activePresetId: preset.id });
-                setIntakeOptions({
-                  ...preset.options,
-                  perSiteSubfolder: snapshot.settings.perSiteSubfolder,
-                  embedThumbnail: preset.options.embedThumbnail,
-                  downloadSubtitles: preset.options.downloadSubtitles,
-                  extractionDepth: preset.options.extractionDepth,
-                });
-                showToast(`Armed preset: ${preset.name}`);
-              }}
-              onSavePresets={(presets, activePresetId) => {
-                client.updateSettings({
-                  presets,
-                  ...(activePresetId ? { activePresetId } : {}),
-                });
-                showToast('Presets saved');
-              }}
-            />
+            <Suspense fallback={<div className="flex-1 bg-[#0A0A0B]" />}>
+              <PresetsView
+                settings={snapshot.settings}
+                onSelectPreset={(preset) => {
+                  client.updateSettings({ activePresetId: preset.id });
+                  setIntakeOptions({
+                    ...preset.options,
+                    perSiteSubfolder: snapshot.settings.perSiteSubfolder,
+                    embedThumbnail: preset.options.embedThumbnail,
+                    downloadSubtitles: preset.options.downloadSubtitles,
+                    extractionDepth: preset.options.extractionDepth,
+                  });
+                  showToast(`Armed preset: ${preset.name}`);
+                }}
+                onSavePresets={(presets, activePresetId) => {
+                  client.updateSettings({
+                    presets,
+                    ...(activePresetId ? { activePresetId } : {}),
+                  });
+                  showToast('Presets saved');
+                }}
+              />
+            </Suspense>
           ) : navTab === 'settings' ? (
-            <SettingsView
-              snapshot={snapshot}
-              onUpdate={(patch) => client.updateSettings(patch)}
-              onToast={showToast}
-            />
+            <Suspense fallback={<div className="flex-1 bg-[#0A0A0B]" />}>
+              <SettingsView
+                snapshot={snapshot}
+                onUpdate={(patch) => client.updateSettings(patch)}
+                onToast={showToast}
+              />
+            </Suspense>
           ) : (
             <div className="flex-1 min-h-0 flex flex-col overflow-y-auto md:overflow-hidden">
               {/* Public Web Companion & OSS Welcome Deck (Web Mode only, hidden in Desktop App) */}
@@ -572,18 +593,20 @@ export const App: React.FC = () => {
 
                 <AnimatePresence>
                   {snapshot.activeProbe && (
-                    <StagingPicker
-                      batch={snapshot.activeProbe}
-                      baseOptions={intakeOptions}
-                      onCancelProbe={() =>
-                        snapshot.activeProbe && client.cancelProbe(snapshot.activeProbe.id)
-                      }
-                      onClear={() => client.clearProbe()}
-                      onEnqueue={(items) => {
-                        client.enqueueItems(items);
-                        showToast(`Queued ${items.length} capture${items.length > 1 ? 's' : ''}`);
-                      }}
-                    />
+                    <Suspense fallback={null}>
+                      <StagingPicker
+                        batch={snapshot.activeProbe}
+                        baseOptions={intakeOptions}
+                        onCancelProbe={() =>
+                          snapshot.activeProbe && client.cancelProbe(snapshot.activeProbe.id)
+                        }
+                        onClear={() => client.clearProbe()}
+                        onEnqueue={(items) => {
+                          client.enqueueItems(items);
+                          showToast(`Queued ${items.length} capture${items.length > 1 ? 's' : ''}`);
+                        }}
+                      />
+                    </Suspense>
                   )}
                 </AnimatePresence>
               </div>
@@ -681,21 +704,23 @@ export const App: React.FC = () => {
         {/* Contextual Signal Inspector */}
         <AnimatePresence>
           {selectedJob && isQueueTab && (
-            <JobInspector
-              job={selectedJob}
-              onClose={() => setSelectedJobId(null)}
-              onOpenFile={handleOpenFile}
-              onRevealFolder={handleRevealFolder}
-              onCopyText={(t) => {
-                client.copyText(t);
-                showToast('Copied to clipboard');
-              }}
-              onOpenUrl={(u) => client.openExternalUrl(u)}
-              onReDownload={(id, override) => {
-                client.retryJob(id, override);
-                showToast('Queued re-capture with new format');
-              }}
-            />
+            <Suspense fallback={null}>
+              <JobInspector
+                job={selectedJob}
+                onClose={() => setSelectedJobId(null)}
+                onOpenFile={handleOpenFile}
+                onRevealFolder={handleRevealFolder}
+                onCopyText={(t) => {
+                  client.copyText(t);
+                  showToast('Copied to clipboard');
+                }}
+                onOpenUrl={(u) => client.openExternalUrl(u)}
+                onReDownload={(id, override) => {
+                  client.retryJob(id, override);
+                  showToast('Queued re-capture with new format');
+                }}
+              />
+            </Suspense>
           )}
         </AnimatePresence>
       </div>
@@ -719,13 +744,15 @@ export const App: React.FC = () => {
       {/* Web Companion Bridge Modal */}
       <AnimatePresence>
         {bridgeModalOpen && (
-          <BridgeModal
-            onClose={() => setBridgeModalOpen(false)}
-            onConnectionChange={(ok) => {
-              setBridgeConnected(ok);
-              if (ok) showToast('Paired with Siphon Desktop Bridge');
-            }}
-          />
+          <Suspense fallback={null}>
+            <BridgeModal
+              onClose={() => setBridgeModalOpen(false)}
+              onConnectionChange={(ok) => {
+                setBridgeConnected(ok);
+                if (ok) showToast('Paired with Siphon Desktop Bridge');
+              }}
+            />
+          </Suspense>
         )}
       </AnimatePresence>
     </div>
