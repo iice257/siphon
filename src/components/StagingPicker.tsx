@@ -214,11 +214,7 @@ export const StagingPicker: React.FC<StagingPickerProps> = ({
         {/* Live Probing Signal Bar */}
         {batch.status === 'probing' && (
           <div className="h-[2.5px] w-full bg-white/[0.04] overflow-hidden">
-            <motion.div
-              className="h-full w-1/3 bg-gradient-to-r from-transparent via-[#FF541F] to-transparent"
-              animate={{ x: ['-100%', '320%'] }}
-              transition={{ duration: 1.25, repeat: Infinity, ease: 'easeInOut' }}
-            />
+            <div className="h-full w-1/3 bg-gradient-to-r from-transparent via-[#FF541F] to-transparent animate-siphon-shimmer" />
           </div>
         )}
 

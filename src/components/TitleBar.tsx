@@ -91,7 +91,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({
               <span
                 className={`w-1.5 h-1.5 rounded-full ${
                   snapshot.settings.clipboardWatcherEnabled
-                    ? 'bg-[#FF541F] animate-siphon-pulse'
+                    ? 'bg-[#FF541F] shadow-[0_0_6px_rgba(255,84,31,0.75)]'
                     : 'bg-[#52504C]'
                 }`}
               />

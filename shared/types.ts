@@ -192,6 +192,16 @@ export interface ClipboardPrompt {
   detectedAt: number;
 }
 
+export interface JobProgressDelta {
+  id: string;
+  progress: number;
+  phaseLabel: string;
+  speedBytesPerSec?: number;
+  etaSeconds?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+}
+
 export interface EngineSnapshot {
   version: string;
   platform: string;
@@ -226,6 +236,7 @@ export interface QuickGrabRequest {
 export interface SiphonBridgeApi {
   getSnapshot: () => Promise<EngineSnapshot>;
   onSnapshot: (listener: (snapshot: EngineSnapshot) => void) => () => void;
+  onJobProgress: (listener: (deltas: JobProgressDelta[]) => void) => () => void;
   inspectInput: (req: InspectRequest) => Promise<ProbeBatch>;
   cancelProbe: (probeId: string) => Promise<void>;
   clearProbe: () => Promise<void>;

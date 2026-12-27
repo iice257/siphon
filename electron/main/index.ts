@@ -20,6 +20,7 @@ import type {
   EngineSnapshot,
   EnqueueItemRequest,
   InspectRequest,
+  JobProgressDelta,
   QuickGrabRequest,
   WindowSurface,
 } from '../../shared/types';
@@ -30,6 +31,13 @@ import {
   isDirectMediaUrl,
   isKnownVideoHost,
 } from '../../shared/urlUtils';
+import {
+  computeTrayMenuKey,
+  getClipboardFingerprint,
+  getClipboardScanSample,
+  hasPlainTextFormat,
+  recordAppCopiedText,
+} from './backgroundUtils';
 import { LocalBridgeServer } from './bridgeServer';
 import { setUserBinOverrideDir, updateYtDlpBinary } from './binaries';
 import { clearSiphonSession, openSiteLoginWindow, sniffPageForMedia } from './sniffer';
@@ -59,7 +67,8 @@ let registeredHotkey: string | null = null;
 
 // Clipboard Watcher loop guard
 let clipboardTimer: NodeJS.Timeout | null = null;
-let lastClipboardText = '';
+let lastClipboardFingerprint = '';
+let lastTrayMenuKey = '';
 const appCopiedTexts = new Set<string>();
 const seenClipboardUrls = new Map<string, number>();
 
@@ -96,15 +105,39 @@ function loadSurface(win: BrowserWindow, hashRoute?: string): void {
   }
 }
 
+function canReceiveWorkspaceIpc(win: BrowserWindow | null): win is BrowserWindow {
+  return Boolean(win && !win.isDestroyed() && win.isVisible() && !win.isMinimized());
+}
+
+function canReceiveMiniIpc(win: BrowserWindow | null): win is BrowserWindow {
+  return Boolean(win && !win.isDestroyed() && win.isVisible());
+}
+
+function sendCatchupSnapshot(win: BrowserWindow | null): void {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('siphon:snapshot', engine.getSnapshot());
+  }
+}
+
 function broadcastSnapshot(snapshot: EngineSnapshot): void {
   if (isQuitting) return;
-  if (workspaceWin && !workspaceWin.isDestroyed()) {
+  if (canReceiveWorkspaceIpc(workspaceWin)) {
     workspaceWin.webContents.send('siphon:snapshot', snapshot);
   }
-  if (miniWin && !miniWin.isDestroyed()) {
+  if (canReceiveMiniIpc(miniWin)) {
     miniWin.webContents.send('siphon:snapshot', snapshot);
   }
   refreshTrayMenu();
+}
+
+function broadcastJobProgress(deltas: JobProgressDelta[]): void {
+  if (deltas.length === 0) return;
+  if (canReceiveWorkspaceIpc(workspaceWin)) {
+    workspaceWin.webContents.send('siphon:jobProgress', deltas);
+  }
+  if (canReceiveMiniIpc(miniWin)) {
+    miniWin.webContents.send('siphon:jobProgress', deltas);
+  }
 }
 
 function showNotification(title: string, body: string, filePathToOpen?: string): void {
@@ -162,7 +195,14 @@ function createWorkspaceWindow(): BrowserWindow {
   });
 
   win.on('show', () => {
-    engine.setSurfaceState({ workspaceOpen: true });
+    const emitted = engine.setSurfaceState({ workspaceOpen: true });
+    if (!emitted || !canReceiveWorkspaceIpc(win)) {
+      sendCatchupSnapshot(win);
+    }
+  });
+
+  win.on('restore', () => {
+    sendCatchupSnapshot(win);
   });
 
   win.on('hide', () => {
@@ -245,7 +285,15 @@ function createMiniWindow(): BrowserWindow {
     engine.setSurfaceState({ miniOpen: true });
   });
 
-  win.on('show', () => engine.setSurfaceState({ miniOpen: true }));
+  win.on('show', () => {
+    const emitted = engine.setSurfaceState({ miniOpen: true });
+    if (!emitted || !canReceiveMiniIpc(win)) {
+      sendCatchupSnapshot(win);
+    }
+  });
+  win.on('restore', () => {
+    sendCatchupSnapshot(win);
+  });
   win.on('hide', () => engine.setSurfaceState({ miniOpen: false }));
   let moveSaveTimer: NodeJS.Timeout | null = null;
   win.on('moved', () => {
@@ -361,24 +409,33 @@ function syncClipboardWatcher(): void {
       clearInterval(clipboardTimer);
       clipboardTimer = null;
     }
+    lastClipboardFingerprint = '';
+    appCopiedTexts.clear();
     return;
   }
 
   if (clipboardTimer) return;
-  lastClipboardText = clipboard.readText().trim();
+  lastClipboardFingerprint = hasPlainTextFormat(clipboard.availableFormats())
+    ? getClipboardFingerprint(clipboard.readText())
+    : '';
 
   clipboardTimer = setInterval(() => {
-    const current = clipboard.readText().trim();
-    if (!current || current === lastClipboardText) return;
-    lastClipboardText = current;
+    if (!hasPlainTextFormat(clipboard.availableFormats())) return;
+    const raw = clipboard.readText();
+    if (!raw) return;
+    const fingerprint = getClipboardFingerprint(raw);
+    if (!fingerprint || fingerprint === lastClipboardFingerprint) return;
+    lastClipboardFingerprint = fingerprint;
 
     // Loop guard: ignore text that Siphon itself copied
-    if (appCopiedTexts.has(current)) {
-      appCopiedTexts.delete(current);
+    if (appCopiedTexts.has(fingerprint)) {
+      appCopiedTexts.delete(fingerprint);
       return;
     }
 
-    const urls = extractUrlsFromText(current);
+    const scanSample = getClipboardScanSample(raw);
+    if (!scanSample) return;
+    const urls = extractUrlsFromText(scanSample);
     if (urls.length === 0) return;
 
     // Only auto-trigger on recognizable video platforms or direct media URLs so normal web browsing links don't spam
@@ -419,6 +476,17 @@ function refreshTrayMenu(): void {
   const settings = engine.getSettings();
   const activeCount = engine.getActiveCount();
   const miniVisible = Boolean(miniWin && !miniWin.isDestroyed() && miniWin.isVisible());
+
+  const nextKey = computeTrayMenuKey({
+    activeCount,
+    miniVisible,
+    clipboardWatcherEnabled: settings.clipboardWatcherEnabled,
+    activePresetId: settings.activePresetId,
+    globalHotkey: settings.globalHotkey,
+    presets: settings.presets,
+  });
+  if (nextKey === lastTrayMenuKey) return;
+  lastTrayMenuKey = nextKey;
 
   const presetItems: Electron.MenuItemConstructorOptions[] = settings.presets.map((p) => ({
     label: p.name,
@@ -476,7 +544,7 @@ function refreshTrayMenu(): void {
     {
       label: 'Open Downloads Folder',
       click: () => {
-        shell.openPath(settings.downloadDir).catch(() => {});
+        shell.openPath(engine.getSettings().downloadDir).catch(() => {});
       },
     },
     { type: 'separator' },
@@ -494,6 +562,7 @@ function refreshTrayMenu(): void {
 }
 
 function createTray(): void {
+  lastTrayMenuKey = '';
   const icon = nativeImage.createFromPath(getIconPath('tray.png'));
   tray = new Tray(icon.isEmpty() ? nativeImage.createFromPath(getIconPath('icon.ico')) : icon);
   tray.on('click', () => {
@@ -538,7 +607,6 @@ function wireIpcHandlers(): void {
     if (patch.bridgeEnabled !== undefined || patch.bridgePort !== undefined) {
       bridge.syncWithSettings();
     }
-    refreshTrayMenu();
     return updated;
   });
 
@@ -611,7 +679,7 @@ function wireIpcHandlers(): void {
   });
 
   ipcMain.handle('siphon:copyText', (_e, text: string) => {
-    appCopiedTexts.add(text.trim());
+    recordAppCopiedText(appCopiedTexts, text, engine.getSettings().clipboardWatcherEnabled);
     clipboard.writeText(text);
   });
 
@@ -683,6 +751,7 @@ app.whenReady().then(() => {
     defaultDownloadDir: defaultDl,
     callbacks: {
       onSnapshot: broadcastSnapshot,
+      onJobProgress: broadcastJobProgress,
       onNotify: showNotification,
       onRequestOpenWorkspacePicker: () => showWorkspaceWindow(),
       sniffFn: sniffPageForMedia,
