@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -37,6 +38,8 @@ export interface DownloadExecutorCallbacks {
 }
 
 const PROGRESS_MARKER = 'SIPHON_PROG|';
+const RANGED_HTTP_THRESHOLD_BYTES = 4 * 1024 * 1024;
+const RANGED_HTTP_CONCURRENCY = 8;
 
 function getUniqueFilePath(dir: string, baseName: string, ext: string): string {
   const cleanExt = ext.replace(/^\./, '');
@@ -49,16 +52,26 @@ function getUniqueFilePath(dir: string, baseName: string, ext: string): string {
   return candidate;
 }
 
-function moveFileSafe(src: string, dest: string): void {
-  try {
-    fs.renameSync(src, dest);
-  } catch {
-    fs.copyFileSync(src, dest);
+export async function moveFileSafe(src: string, dest: string): Promise<void> {
+  // Retry atomic rename briefly for transient Windows AV/indexer locks before async copy fallback
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      fs.unlinkSync(src);
-    } catch {
-      // ignore
+      await fsp.rename(src, dest);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 40 * (attempt + 1)));
+        continue;
+      }
+      break;
     }
+  }
+  await fsp.copyFile(src, dest);
+  try {
+    await fsp.unlink(src);
+  } catch {
+    // ignore
   }
 }
 
@@ -165,28 +178,20 @@ export class DownloadExecutor {
     if (handle.child?.pid) {
       await killProcessTree(handle.child.pid);
     }
-    this.cleanupTempDir(handle.tempDir);
+    await this.cleanupTempDir(handle.tempDir);
   }
 
   public async cancelAll(): Promise<void> {
     await Promise.all(Array.from(this.active.keys()).map((id) => this.cancelJob(id)));
   }
 
-  private cleanupTempDir(tempDir: string): void {
+  private async cleanupTempDir(tempDir: string): Promise<void> {
     try {
-      if (fs.existsSync(tempDir)) {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-      }
+      await fsp.rm(tempDir, { recursive: true, force: true });
     } catch {
       // Retry shortly on Windows file handle release
       setTimeout(() => {
-        try {
-          if (fs.existsSync(tempDir)) {
-            fs.rmSync(tempDir, { recursive: true, force: true });
-          }
-        } catch {
-          // ignore
-        }
+        fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
       }, 900);
     }
   }
@@ -317,7 +322,9 @@ export class DownloadExecutor {
   }
 
   /**
-   * Direct HTTP streaming download fallback for plain .mp4/.webm/.mp3 files when yt-dlp is unnecessary or rejects a header-signed CDN.
+   * Direct HTTP streaming download with automatic 8-connection ranged parallelization for
+   * >= 4 MB files on servers supporting Accept-Ranges: bytes, falling back cleanly to
+   * single-stream fetch when range requests are unavailable or rejected.
    */
   private async downloadDirectHttp(
     url: string,
@@ -337,6 +344,41 @@ export class DownloadExecutor {
     }
     if (job.headers) Object.assign(headers, job.headers);
 
+    // Probe byte-range capability with a short timeout; failure silently falls back to single stream
+    let rangedTotal: number | null = null;
+    try {
+      const headCtrl = new AbortController();
+      const headTimer = setTimeout(() => headCtrl.abort(), 3000);
+      const onParentAbort = () => headCtrl.abort();
+      handle.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+      try {
+        const headRes = await fetch(url, {
+          method: 'HEAD',
+          headers,
+          redirect: 'follow',
+          signal: headCtrl.signal,
+        });
+        if (headRes.ok) {
+          const acceptRanges = (headRes.headers.get('accept-ranges') || '').toLowerCase();
+          const len = Number(headRes.headers.get('content-length') || '0');
+          if (acceptRanges.includes('bytes') && Number.isFinite(len) && len >= RANGED_HTTP_THRESHOLD_BYTES) {
+            rangedTotal = len;
+          }
+        }
+      } finally {
+        clearTimeout(headTimer);
+        handle.abortController.signal.removeEventListener('abort', onParentAbort);
+      }
+    } catch {
+      if (handle.canceled) throw new Error('Canceled');
+    }
+
+    if (rangedTotal !== null) {
+      const ok = await this.downloadDirectHttpRanged(url, destPath, rangedTotal, headers, handle, job, progressScale);
+      if (ok) return;
+      if (handle.canceled) throw new Error('Canceled');
+    }
+
     const res = await fetch(url, {
       headers,
       redirect: 'follow',
@@ -348,7 +390,7 @@ export class DownloadExecutor {
 
     const totalHeader = res.headers.get('content-length');
     const total = totalHeader ? Number(totalHeader) : undefined;
-    const outStream = fs.createWriteStream(destPath);
+    const outStream = fs.createWriteStream(destPath, { highWaterMark: 256 * 1024 });
     const reader = res.body.getReader();
 
     let downloaded = 0;
@@ -388,6 +430,118 @@ export class DownloadExecutor {
     } catch (err) {
       outStream.destroy();
       throw err;
+    }
+  }
+
+  private async downloadDirectHttpRanged(
+    url: string,
+    destPath: string,
+    total: number,
+    headers: Record<string, string>,
+    handle: ActiveJobHandle,
+    job: DownloadJob,
+    progressScale: { offset: number; span: number }
+  ): Promise<boolean> {
+    const parts = Math.min(RANGED_HTTP_CONCURRENCY, Math.max(2, Math.floor(total / (512 * 1024))));
+    const partSize = Math.ceil(total / parts);
+    const fh = await fsp.open(destPath, 'w');
+    let downloaded = 0;
+    let lastEmit = Date.now();
+    let lastBytes = 0;
+    const rangeCtrl = new AbortController();
+    const onParentAbort = () => rangeCtrl.abort();
+    handle.abortController.signal.addEventListener('abort', onParentAbort, { once: true });
+
+    try {
+      await fh.truncate(total);
+      job.totalBytes = total;
+
+      const emitProgress = () => {
+        const now = Date.now();
+        if (now - lastEmit < 180) return;
+        const dt = (now - lastEmit) / 1000;
+        const speed = dt > 0 ? (downloaded - lastBytes) / dt : 0;
+        const rawPct = total > 0 ? Math.min(100, (downloaded / total) * 100) : 50;
+        job.progress = Math.min(99, Math.round((progressScale.offset + (rawPct / 100) * progressScale.span) * 10) / 10);
+        job.downloadedBytes = downloaded;
+        job.speedBytesPerSec = speed;
+        job.etaSeconds = speed > 0 ? Math.max(0, (total - downloaded) / speed) : undefined;
+        this.callbacks.onJobUpdated({ ...job });
+        lastEmit = now;
+        lastBytes = downloaded;
+      };
+
+      let fallbackRequired = false;
+      const downloadSlice = async (start: number, end: number): Promise<void> => {
+        let pos = start;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (handle.canceled || rangeCtrl.signal.aborted) throw new Error('Canceled');
+          try {
+            const res = await fetch(url, {
+              headers: { ...headers, Range: `bytes=${pos}-${end}` },
+              redirect: 'follow',
+              signal: rangeCtrl.signal,
+            });
+            if (res.status !== 206 || !res.body) {
+              fallbackRequired = true;
+              rangeCtrl.abort();
+              return;
+            }
+            const reader = res.body.getReader();
+            while (true) {
+              if (handle.canceled || rangeCtrl.signal.aborted) {
+                await reader.cancel().catch(() => {});
+                throw new Error('Canceled');
+              }
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                const maxWritable = end - pos + 1;
+                const slice = value.byteLength > maxWritable ? value.subarray(0, maxWritable) : value;
+                if (slice.byteLength > 0) {
+                  await fh.write(slice, 0, slice.byteLength, pos);
+                  pos += slice.byteLength;
+                  downloaded += slice.byteLength;
+                  emitProgress();
+                }
+                if (pos > end) {
+                  await reader.cancel().catch(() => {});
+                  break;
+                }
+              }
+            }
+            if (pos > end) return;
+            throw new Error(`Truncated range slice (${pos - 1} < ${end})`);
+          } catch (err) {
+            if (handle.canceled || fallbackRequired) throw err;
+            if (attempt >= 2) throw err;
+            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+          }
+        }
+      };
+
+      const tasks: Promise<void>[] = [];
+      for (let i = 0; i < parts; i++) {
+        const start = i * partSize;
+        const end = Math.min(total - 1, start + partSize - 1);
+        if (start <= end) tasks.push(downloadSlice(start, end));
+      }
+
+      await Promise.all(tasks);
+      if (fallbackRequired) {
+        await fh.close().catch(() => {});
+        await fsp.unlink(destPath).catch(() => {});
+        return false;
+      }
+      await fh.close();
+      return true;
+    } catch {
+      await fh.close().catch(() => {});
+      await fsp.unlink(destPath).catch(() => {});
+      if (handle.canceled) throw new Error('Canceled');
+      return false;
+    } finally {
+      handle.abortController.signal.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -607,7 +761,7 @@ export class DownloadExecutor {
 
           const finalPath = getUniqueFilePath(baseOutputDir, safeTitle, job.options.videoContainer);
           if (!hasTrim && (srcExt === job.options.videoContainer || !ffBin.exists)) {
-            moveFileSafe(rawPath, finalPath);
+            await moveFileSafe(rawPath, finalPath);
           } else {
             job.status = 'muxing';
             job.phaseLabel = hasTrim
@@ -648,7 +802,7 @@ export class DownloadExecutor {
           const srcFile = files[0];
           const finalExt = path.extname(srcFile).slice(1) || job.options.videoContainer;
           const finalPath = getUniqueFilePath(baseOutputDir, safeTitle, finalExt);
-          moveFileSafe(srcFile, finalPath);
+          await moveFileSafe(srcFile, finalPath);
           producedPaths.push(finalPath);
           job.primaryFilePath = finalPath;
 
@@ -656,7 +810,7 @@ export class DownloadExecutor {
           for (const sub of listSubtitleFilesInDir(tempDir)) {
             const subExt = path.extname(sub).slice(1);
             const subDest = getUniqueFilePath(baseOutputDir, safeTitle, subExt);
-            moveFileSafe(sub, subDest);
+            await moveFileSafe(sub, subDest);
             producedPaths.push(subDest);
           }
         }
@@ -676,7 +830,7 @@ export class DownloadExecutor {
           await this.downloadDirectHttp(job.downloadUrl, rawPath, handle, job, settings, { offset: 0, span: 75 });
           const finalPath = getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, audioExt);
           if (!hasTrim && srcExt === audioExt) {
-            moveFileSafe(rawPath, finalPath);
+            await moveFileSafe(rawPath, finalPath);
           } else {
             if (!ffBin.exists) throw new Error('FFmpeg is required to convert direct media to audio.');
             job.status = 'muxing';
@@ -735,10 +889,10 @@ export class DownloadExecutor {
                 log
               );
             } catch {
-              moveFileSafe(srcFile, finalPath);
+              await moveFileSafe(srcFile, finalPath);
             }
           } else {
-            moveFileSafe(srcFile, finalPath);
+            await moveFileSafe(srcFile, finalPath);
           }
           producedPaths.push(finalPath);
           job.primaryFilePath = finalPath;
@@ -848,7 +1002,7 @@ export class DownloadExecutor {
               actualVidExt === vidExt
                 ? videoOutPath
                 : getUniqueFilePath(baseOutputDir, `${safeTitle} [${resTag} video]`, actualVidExt);
-            moveFileSafe(rawVidFile, cleanVidDest);
+            await moveFileSafe(rawVidFile, cleanVidDest);
             producedPaths.push(cleanVidDest);
             job.primaryFilePath = cleanVidDest;
 
@@ -880,7 +1034,7 @@ export class DownloadExecutor {
                 actualAudExt === audExt
                   ? audioOutPath
                   : getUniqueFilePath(baseOutputDir, `${safeTitle} [audio]`, actualAudExt);
-              moveFileSafe(rawAudFile, cleanAudDest);
+              await moveFileSafe(rawAudFile, cleanAudDest);
               producedPaths.push(cleanAudDest);
               job.audioFilePath = cleanAudDest;
             }
@@ -928,7 +1082,7 @@ export class DownloadExecutor {
           this.callbacks.onJobUpdated({ ...job });
           await runStripAudioVideoCopy(rawVidFile, finalPath, directTrim);
         } else {
-          moveFileSafe(rawVidFile, finalPath);
+          await moveFileSafe(rawVidFile, finalPath);
         }
         producedPaths.push(finalPath);
         job.primaryFilePath = finalPath;
@@ -965,7 +1119,7 @@ export class DownloadExecutor {
       }
     } finally {
       this.active.delete(job.id);
-      this.cleanupTempDir(tempDir);
+      await this.cleanupTempDir(tempDir);
       this.callbacks.onJobUpdated({ ...job });
       this.callbacks.onJobFinished?.({ ...job });
     }

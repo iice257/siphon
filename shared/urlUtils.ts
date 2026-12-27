@@ -480,3 +480,93 @@ export function formatClipTimestamp(seconds: number): string {
   if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`;
   return `${m}:${String(sec).padStart(2, '0')}`;
 }
+
+/**
+ * Identifies URLs that are unambiguously a single downloadable media asset (direct file or
+ * single-video watch URL without playlist/carousel ambiguity), allowing quickGrab() to enqueue
+ * immediately without paying a redundant full pre-probe subprocess spawn.
+ */
+export function isFastQuickGrabUrl(rawUrl: string): {
+  fast: boolean;
+  kind: 'direct' | 'single-video' | null;
+  isAudioOnly: boolean;
+  suggestedTitle: string;
+} {
+  try {
+    const u = new URL(rawUrl);
+    const direct = isDirectMediaUrl(rawUrl);
+    if (direct.isDirect && (direct.kind === 'video' || direct.kind === 'audio')) {
+      const lastSeg = decodeURIComponent(u.pathname.split('/').pop() || '').replace(/\.[^.]+$/, '');
+      return {
+        fast: true,
+        kind: 'direct',
+        isAudioOnly: direct.kind === 'audio',
+        suggestedTitle: sanitizeFilename(lastSeg || 'Direct Media', 110),
+      };
+    }
+
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
+    const hasPlaylistParam = u.searchParams.has('list') || u.searchParams.has('index');
+
+    if ((host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') && !hasPlaylistParam) {
+      const vid = u.searchParams.get('v');
+      if (u.pathname === '/watch' && vid && /^[A-Za-z0-9_-]{6,20}$/.test(vid)) {
+        return {
+          fast: true,
+          kind: 'single-video',
+          isAudioOnly: host === 'music.youtube.com',
+          suggestedTitle: `${host === 'music.youtube.com' ? 'YouTube Music' : 'YouTube'} ${vid}`,
+        };
+      }
+      const shortsMatch = /^\/shorts\/([A-Za-z0-9_-]{6,20})\/?$/.exec(u.pathname);
+      if (shortsMatch) {
+        return {
+          fast: true,
+          kind: 'single-video',
+          isAudioOnly: false,
+          suggestedTitle: `YouTube Short ${shortsMatch[1]}`,
+        };
+      }
+    }
+
+    if (host === 'youtu.be' && !hasPlaylistParam) {
+      const id = u.pathname.replace(/^\/+|\/+$/g, '');
+      if (/^[A-Za-z0-9_-]{6,20}$/.test(id)) {
+        return {
+          fast: true,
+          kind: 'single-video',
+          isAudioOnly: false,
+          suggestedTitle: `YouTube ${id}`,
+        };
+      }
+    }
+
+    if (host === 'tiktok.com' || host === 'm.tiktok.com') {
+      const ttMatch = /^\/@[^/]+\/video\/(\d+)\/?$/.exec(u.pathname);
+      if (ttMatch) {
+        return {
+          fast: true,
+          kind: 'single-video',
+          isAudioOnly: false,
+          suggestedTitle: `TikTok ${ttMatch[1]}`,
+        };
+      }
+    }
+
+    if (host === 'vimeo.com') {
+      const vmMatch = /^\/(\d+)\/?$/.exec(u.pathname);
+      if (vmMatch) {
+        return {
+          fast: true,
+          kind: 'single-video',
+          isAudioOnly: false,
+          suggestedTitle: `Vimeo ${vmMatch[1]}`,
+        };
+      }
+    }
+
+    return { fast: false, kind: null, isAudioOnly: false, suggestedTitle: '' };
+  } catch {
+    return { fast: false, kind: null, isAudioOnly: false, suggestedTitle: '' };
+  }
+}
