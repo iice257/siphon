@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   ArrowDown,
@@ -26,6 +26,10 @@ import type {
   ResolvedMediaItem,
 } from '@shared/types';
 import { formatBytes, formatDuration } from '@shared/urlUtils';
+import { useVirtualWindow } from '@/lib/virtualList';
+
+export const STAGING_ROW_HEIGHT = 64;
+export const STAGING_OVERSCAN = 4;
 
 interface StagingPickerProps {
   batch: ProbeBatch;
@@ -33,6 +37,22 @@ interface StagingPickerProps {
   onCancelProbe: () => void;
   onClear: () => void;
   onEnqueue: (items: EnqueueItemRequest[]) => void;
+}
+
+interface StagingRowProps {
+  item: ResolvedMediaItem;
+  index: number;
+  checked: boolean;
+  baseOptions: DownloadOptions;
+  override: Partial<DownloadOptions> | undefined;
+  customTitle: string | undefined;
+  isEditing: boolean;
+  onToggle: (id: string) => void;
+  onStartEdit: (id: string) => void;
+  onEndEdit: () => void;
+  onRename: (id: string, title: string) => void;
+  onPatchOption: (id: string, patch: Partial<DownloadOptions>) => void;
+  onCaptureSingle: (item: ResolvedMediaItem, options: DownloadOptions, customTitle?: string) => void;
 }
 
 const TIER_META: Record<ExtractionTier, { label: string; style: string }> = {
@@ -58,7 +78,244 @@ const TIER_META: Record<ExtractionTier, { label: string; style: string }> = {
   },
 };
 
-export const StagingPicker: React.FC<StagingPickerProps> = ({
+const STANDARD_RESOLUTIONS = new Set(['best', '2160', '1440', '1080', '720', '480', '360']);
+
+function computeItemOptions(
+  item: ResolvedMediaItem,
+  baseOptions: DownloadOptions,
+  override: Partial<DownloadOptions> | undefined
+): DownloadOptions {
+  return {
+    ...baseOptions,
+    ...(item.isAudioOnly && baseOptions.outputMode === 'video+audio'
+      ? { outputMode: 'audio-only' as OutputMode }
+      : {}),
+    ...(override || {}),
+  };
+}
+
+function areStagingRowPropsEqual(prev: StagingRowProps, next: StagingRowProps): boolean {
+  return (
+    prev.item === next.item &&
+    prev.index === next.index &&
+    prev.checked === next.checked &&
+    prev.baseOptions === next.baseOptions &&
+    prev.override === next.override &&
+    prev.customTitle === next.customTitle &&
+    prev.isEditing === next.isEditing &&
+    prev.onToggle === next.onToggle &&
+    prev.onStartEdit === next.onStartEdit &&
+    prev.onEndEdit === next.onEndEdit &&
+    prev.onRename === next.onRename &&
+    prev.onPatchOption === next.onPatchOption &&
+    prev.onCaptureSingle === next.onCaptureSingle
+  );
+}
+
+const StagingRow = React.memo<StagingRowProps>(
+  ({
+    item,
+    index,
+    checked,
+    baseOptions,
+    override,
+    customTitle,
+    isEditing,
+    onToggle,
+    onStartEdit,
+    onEndEdit,
+    onRename,
+    onPatchOption,
+    onCaptureSingle,
+  }) => {
+    const opts = useMemo(
+      () => computeItemOptions(item, baseOptions, override),
+      [item, baseOptions, override]
+    );
+    const videoFormats = useMemo(
+      () => item.formats.filter((f) => f.hasVideo && f.height),
+      [item.formats]
+    );
+
+    const tierInfo = TIER_META[item.tier];
+    const displayTitle = customTitle ?? item.title;
+
+    return (
+      <div
+        style={{ height: STAGING_ROW_HEIGHT, contain: 'layout style' }}
+        className={`px-4 border-b border-white/[0.05] flex items-center gap-3 transition-colors ${
+          checked ? 'bg-[#FF541F]/[0.045]' : 'hover:bg-white/[0.02]'
+        }`}
+      >
+        {/* Index + Checkbox */}
+        <span className="font-mono text-[10px] text-[#52504C] w-4 shrink-0 select-none">
+          {String(index + 1).padStart(2, '0')}
+        </span>
+        <button
+          type="button"
+          onClick={() => onToggle(item.id)}
+          aria-label={`Select ${displayTitle}`}
+          className={`shrink-0 transition-colors ${
+            checked ? 'text-[#FF541F]' : 'text-[#52504C] hover:text-[#94918A]'
+          }`}
+        >
+          {checked ? <CheckSquare size={17} weight="fill" /> : <Square size={17} weight="regular" />}
+        </button>
+
+        {/* Thumbnail */}
+        <div className="w-[74px] h-[42px] rounded-md overflow-hidden bg-[#060607] border border-white/[0.08] shrink-0 relative flex items-center justify-center">
+          {item.thumbnail ? (
+            <img
+              src={item.thumbnail}
+              alt=""
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+              loading="lazy"
+            />
+          ) : item.isAudioOnly ? (
+            <MusicNotes size={17} className="text-[#FF7447]/80" />
+          ) : (
+            <FilmSlate size={17} className="text-[#4B4945]" />
+          )}
+          {item.duration !== undefined && item.duration > 0 && (
+            <span className="absolute bottom-1 right-1 px-1 py-px rounded bg-black/85 font-mono text-[9px] text-[#F2F0EC]">
+              {formatDuration(item.duration)}
+            </span>
+          )}
+        </div>
+
+        {/* Metadata + Inline Rename */}
+        <div className="flex-1 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
+            {isEditing ? (
+              <input
+                type="text"
+                autoFocus
+                value={displayTitle}
+                onChange={(e) => onRename(item.id, e.target.value)}
+                onBlur={onEndEdit}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === 'Escape') onEndEdit();
+                }}
+                className="flex-1 min-w-0 h-6 px-2 rounded bg-[#060607] border border-[#FF541F]/60 text-[12.5px] text-[#F2F0EC] focus:outline-none"
+              />
+            ) : (
+              <div className="flex items-center gap-1.5 min-w-0 group/title">
+                <span
+                  onDoubleClick={() => onStartEdit(item.id)}
+                  title="Double-click to customize output filename"
+                  className="text-[12.5px] font-medium text-[#F2F0EC] truncate cursor-text"
+                >
+                  {displayTitle}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onStartEdit(item.id)}
+                  title="Rename file before capture"
+                  className="opacity-0 group-hover/title:opacity-100 text-[#6D6A64] hover:text-[#F2F0EC] transition-opacity shrink-0"
+                >
+                  <PencilSimple size={11} />
+                </button>
+              </div>
+            )}
+            <span
+              className={`shrink-0 font-mono text-[9.5px] tracking-[0.04em] px-1.5 py-px rounded border ${tierInfo.style}`}
+            >
+              {tierInfo.label}
+            </span>
+          </div>
+          <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#7C7973] truncate">
+            <span className="inline-flex items-center gap-1 text-[#A9A69E]">
+              <Globe size={11} />
+              {item.platform}
+            </span>
+            <span>·</span>
+            <span className="truncate">{item.discoveredVia}</span>
+            {item.filesizeEstimate ? (
+              <>
+                <span>·</span>
+                <span className="font-mono text-[#94918A]">{formatBytes(item.filesizeEstimate)}</span>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Per-Item Mode & Resolution */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          <select
+            aria-label="Item output mode"
+            value={opts.outputMode}
+            onChange={(e) =>
+              onPatchOption(item.id, { outputMode: e.target.value as OutputMode })
+            }
+            className="h-7 px-2 rounded-md bg-[#060607] border border-white/[0.08] text-[11px] text-[#E2DFD9] focus:outline-none"
+          >
+            <option value="video+audio" className="bg-[#121215]">Video + Audio</option>
+            <option value="audio-only" className="bg-[#121215]">Audio Only</option>
+            <option value="separate" className="bg-[#121215]">Split V + A</option>
+            <option value="video-only" className="bg-[#121215]">Silent Video</option>
+          </select>
+
+          {opts.outputMode !== 'audio-only' && (
+            <select
+              aria-label="Item resolution"
+              value={opts.specificFormatId || opts.resolution}
+              onChange={(e) => {
+                const val = e.target.value;
+                if (STANDARD_RESOLUTIONS.has(val)) {
+                  onPatchOption(item.id, {
+                    resolution: val as ResolutionTarget,
+                    specificFormatId: undefined,
+                  });
+                } else {
+                  const matched = videoFormats.find((f) => f.formatId === val);
+                  onPatchOption(item.id, {
+                    specificFormatId: val,
+                    resolution: matched?.height
+                      ? (String(matched.height) as ResolutionTarget)
+                      : opts.resolution,
+                  });
+                }
+              }}
+              className="h-7 max-w-[140px] px-2 rounded-md bg-[#060607] border border-white/[0.08] font-mono text-[11px] text-[#E2DFD9] focus:outline-none"
+            >
+              <option value="best" className="bg-[#121215]">Max Available</option>
+              {videoFormats.length > 0 ? (
+                videoFormats.map((f) => (
+                  <option key={f.formatId} value={f.formatId} className="bg-[#121215]">
+                    {f.height}p{f.fps && f.fps >= 48 ? f.fps : ''}
+                    {f.filesize ? ` (${formatBytes(f.filesize)})` : ''}
+                  </option>
+                ))
+              ) : (
+                <>
+                  <option value="2160" className="bg-[#121215]">2160p (4K)</option>
+                  <option value="1080" className="bg-[#121215]">1080p</option>
+                  <option value="720" className="bg-[#121215]">720p</option>
+                  <option value="480" className="bg-[#121215]">480p</option>
+                </>
+              )}
+            </select>
+          )}
+
+          <button
+            type="button"
+            title="Capture this item immediately"
+            onClick={() => onCaptureSingle(item, opts, customTitle)}
+            className="w-7 h-7 rounded-md milled-key hover:!bg-[#FF541F] hover:!border-[#FF541F] text-[#E2DFD9] hover:text-[#0A0807] flex items-center justify-center transition-colors"
+          >
+            <ArrowDown size={13} weight="bold" />
+          </button>
+        </div>
+      </div>
+    );
+  },
+  areStagingRowPropsEqual
+);
+
+StagingRow.displayName = 'StagingRow';
+
+const StagingPickerInner: React.FC<StagingPickerProps> = ({
   batch,
   baseOptions,
   onCancelProbe,
@@ -77,13 +334,21 @@ export const StagingPicker: React.FC<StagingPickerProps> = ({
       if (prev.size === 0 && batch.items.length > 0) {
         return new Set(batch.items.map((i) => i.id));
       }
-      const next = new Set(prev);
-      for (const item of batch.items) {
-        if (!next.has(item.id) && prev.size === 0) next.add(item.id);
-      }
-      return next;
+      return prev;
     });
   }, [batch.id, batch.items.length]);
+
+  const { oneHopCount, sniffedCount, audioCount } = useMemo(() => {
+    let oneHop = 0;
+    let sniffed = 0;
+    let audio = 0;
+    for (const item of batch.items) {
+      if (item.tier === 'tier2-1hop') oneHop++;
+      if (item.tier === 'tier3-sniffer') sniffed++;
+      if (item.isAudioOnly) audio++;
+    }
+    return { oneHopCount: oneHop, sniffedCount: sniffed, audioCount: audio };
+  }, [batch.items]);
 
   const filteredItems = useMemo(() => {
     if (tierFilter === 'all') return batch.items;
@@ -92,60 +357,75 @@ export const StagingPicker: React.FC<StagingPickerProps> = ({
     return batch.items.filter((i) => Boolean(i.isAudioOnly));
   }, [batch.items, tierFilter]);
 
-  const toggleItem = (id: string) => {
+  const { scrollRef, range, resetScroll } = useVirtualWindow({
+    itemCount: filteredItems.length,
+    itemHeight: STAGING_ROW_HEIGHT,
+    overscan: STAGING_OVERSCAN,
+    defaultViewportHeight: 340,
+  });
+
+  useEffect(() => {
+    resetScroll();
+  }, [batch.id, tierFilter, resetScroll]);
+
+  const toggleItem = useCallback((id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
 
-  const selectAllVisible = () => {
+  const selectAllVisible = useCallback(() => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
       for (const i of filteredItems) next.add(i.id);
       return next;
     });
-  };
+  }, [filteredItems]);
 
-  const clearSelection = () => setSelectedIds(new Set());
+  const clearSelection = useCallback(() => setSelectedIds(new Set()), []);
 
-  const getItemOptions = (item: ResolvedMediaItem): DownloadOptions => ({
-    ...baseOptions,
-    ...(item.isAudioOnly && baseOptions.outputMode === 'video+audio'
-      ? { outputMode: 'audio-only' as OutputMode }
-      : {}),
-    ...(itemOverrides[item.id] || {}),
-  });
+  const startEdit = useCallback((id: string) => setEditingId(id), []);
+  const endEdit = useCallback(() => setEditingId(null), []);
 
-  const getEffectiveItem = (item: ResolvedMediaItem): ResolvedMediaItem => {
-    const renamed = customTitles[item.id]?.trim();
-    return renamed ? { ...item, title: renamed } : item;
-  };
+  const renameItem = useCallback((id: string, title: string) => {
+    setCustomTitles((prev) => ({ ...prev, [id]: title }));
+  }, []);
 
-  const patchItemOption = (itemId: string, patch: Partial<DownloadOptions>) => {
+  const patchItemOption = useCallback((itemId: string, patch: Partial<DownloadOptions>) => {
     setItemOverrides((prev) => ({
       ...prev,
       [itemId]: { ...(prev[itemId] || {}), ...patch },
     }));
-  };
+  }, []);
+
+  const captureSingleItem = useCallback(
+    (item: ResolvedMediaItem, options: DownloadOptions, customTitle?: string) => {
+      const renamed = customTitle?.trim();
+      const effectiveItem = renamed ? { ...item, title: renamed } : item;
+      onEnqueue([{ item: effectiveItem, options }]);
+    },
+    [onEnqueue]
+  );
 
   const handleDownloadSelected = () => {
     const chosen = batch.items.filter((i) => selectedIds.has(i.id));
     if (chosen.length === 0) return;
     onEnqueue(
-      chosen.map((item) => ({
-        item: getEffectiveItem(item),
-        options: getItemOptions(item),
-      }))
+      chosen.map((item) => {
+        const renamed = customTitles[item.id]?.trim();
+        return {
+          item: renamed ? { ...item, title: renamed } : item,
+          options: computeItemOptions(item, baseOptions, itemOverrides[item.id]),
+        };
+      })
     );
     onClear();
   };
 
-  const oneHopCount = batch.items.filter((i) => i.tier === 'tier2-1hop').length;
-  const sniffedCount = batch.items.filter((i) => i.tier === 'tier3-sniffer').length;
-  const audioCount = batch.items.filter((i) => Boolean(i.isAudioOnly)).length;
+  const visibleItems = filteredItems.slice(range.startIndex, range.endIndex);
 
   return (
     <motion.section
@@ -312,190 +592,36 @@ export const StagingPicker: React.FC<StagingPickerProps> = ({
           </div>
         )}
 
-        {/* Discovered Video / Track Rows */}
+        {/* Virtualized Discovered Video / Track Rows */}
         {filteredItems.length > 0 && (
-          <div className="max-h-[340px] overflow-y-auto divide-y divide-white/[0.05]">
-            {filteredItems.map((item, idx) => {
-              const checked = selectedIds.has(item.id);
-              const opts = getItemOptions(item);
-              const tierInfo = TIER_META[item.tier];
-              const displayTitle = customTitles[item.id] ?? item.title;
-              const isEditing = editingId === item.id;
-
+          <div ref={scrollRef} className="max-h-[340px] overflow-y-auto" data-virtual-list="staging">
+            {range.topSpacerHeight > 0 && (
+              <div style={{ height: range.topSpacerHeight }} aria-hidden="true" />
+            )}
+            {visibleItems.map((item, offset) => {
+              const idx = range.startIndex + offset;
               return (
-                <div
+                <StagingRow
                   key={item.id}
-                  className={`px-4 py-2.5 flex items-center gap-3 transition-colors ${
-                    checked ? 'bg-[#FF541F]/[0.045]' : 'hover:bg-white/[0.02]'
-                  }`}
-                >
-                  {/* Index + Checkbox */}
-                  <span className="font-mono text-[10px] text-[#52504C] w-4 shrink-0 select-none">
-                    {String(idx + 1).padStart(2, '0')}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => toggleItem(item.id)}
-                    aria-label={`Select ${displayTitle}`}
-                    className={`shrink-0 transition-colors ${
-                      checked ? 'text-[#FF541F]' : 'text-[#52504C] hover:text-[#94918A]'
-                    }`}
-                  >
-                    {checked ? <CheckSquare size={17} weight="fill" /> : <Square size={17} weight="regular" />}
-                  </button>
-
-                  {/* Thumbnail */}
-                  <div className="w-[74px] h-[42px] rounded-md overflow-hidden bg-[#060607] border border-white/[0.08] shrink-0 relative flex items-center justify-center">
-                    {item.thumbnail ? (
-                      <img
-                        src={item.thumbnail}
-                        alt=""
-                        referrerPolicy="no-referrer"
-                        className="w-full h-full object-cover"
-                        loading="lazy"
-                      />
-                    ) : item.isAudioOnly ? (
-                      <MusicNotes size={17} className="text-[#FF7447]/80" />
-                    ) : (
-                      <FilmSlate size={17} className="text-[#4B4945]" />
-                    )}
-                    {item.duration !== undefined && item.duration > 0 && (
-                      <span className="absolute bottom-1 right-1 px-1 py-px rounded bg-black/85 font-mono text-[9px] text-[#F2F0EC]">
-                        {formatDuration(item.duration)}
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Metadata + Inline Rename */}
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2 min-w-0">
-                      {isEditing ? (
-                        <input
-                          type="text"
-                          autoFocus
-                          value={displayTitle}
-                          onChange={(e) =>
-                            setCustomTitles((prev) => ({ ...prev, [item.id]: e.target.value }))
-                          }
-                          onBlur={() => setEditingId(null)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === 'Escape') setEditingId(null);
-                          }}
-                          className="flex-1 min-w-0 h-6 px-2 rounded bg-[#060607] border border-[#FF541F]/60 text-[12.5px] text-[#F2F0EC] focus:outline-none"
-                        />
-                      ) : (
-                        <div className="flex items-center gap-1.5 min-w-0 group/title">
-                          <span
-                            onDoubleClick={() => setEditingId(item.id)}
-                            title="Double-click to customize output filename"
-                            className="text-[12.5px] font-medium text-[#F2F0EC] truncate cursor-text"
-                          >
-                            {displayTitle}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setEditingId(item.id)}
-                            title="Rename file before capture"
-                            className="opacity-0 group-hover/title:opacity-100 text-[#6D6A64] hover:text-[#F2F0EC] transition-opacity shrink-0"
-                          >
-                            <PencilSimple size={11} />
-                          </button>
-                        </div>
-                      )}
-                      <span
-                        className={`shrink-0 font-mono text-[9.5px] tracking-[0.04em] px-1.5 py-px rounded border ${tierInfo.style}`}
-                      >
-                        {tierInfo.label}
-                      </span>
-                    </div>
-                    <div className="mt-0.5 flex items-center gap-2 text-[11px] text-[#7C7973] truncate">
-                      <span className="inline-flex items-center gap-1 text-[#A9A69E]">
-                        <Globe size={11} />
-                        {item.platform}
-                      </span>
-                      <span>·</span>
-                      <span className="truncate">{item.discoveredVia}</span>
-                      {item.filesizeEstimate ? (
-                        <>
-                          <span>·</span>
-                          <span className="font-mono text-[#94918A]">{formatBytes(item.filesizeEstimate)}</span>
-                        </>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {/* Per-Item Mode & Resolution */}
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <select
-                      aria-label="Item output mode"
-                      value={opts.outputMode}
-                      onChange={(e) =>
-                        patchItemOption(item.id, { outputMode: e.target.value as OutputMode })
-                      }
-                      className="h-7 px-2 rounded-md bg-[#060607] border border-white/[0.08] text-[11px] text-[#E2DFD9] focus:outline-none"
-                    >
-                      <option value="video+audio" className="bg-[#121215]">Video + Audio</option>
-                      <option value="audio-only" className="bg-[#121215]">Audio Only</option>
-                      <option value="separate" className="bg-[#121215]">Split V + A</option>
-                      <option value="video-only" className="bg-[#121215]">Silent Video</option>
-                    </select>
-
-                    {opts.outputMode !== 'audio-only' && (
-                      <select
-                        aria-label="Item resolution"
-                        value={opts.specificFormatId || opts.resolution}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (['best', '2160', '1440', '1080', '720', '480', '360'].includes(val)) {
-                            patchItemOption(item.id, {
-                              resolution: val as ResolutionTarget,
-                              specificFormatId: undefined,
-                            });
-                          } else {
-                            const matched = item.formats.find((f) => f.formatId === val);
-                            patchItemOption(item.id, {
-                              specificFormatId: val,
-                              resolution: matched?.height
-                                ? (String(matched.height) as ResolutionTarget)
-                                : opts.resolution,
-                            });
-                          }
-                        }}
-                        className="h-7 max-w-[140px] px-2 rounded-md bg-[#060607] border border-white/[0.08] font-mono text-[11px] text-[#E2DFD9] focus:outline-none"
-                      >
-                        <option value="best" className="bg-[#121215]">Max Available</option>
-                        {item.formats.filter((f) => f.hasVideo && f.height).length > 0 ? (
-                          item.formats
-                            .filter((f) => f.hasVideo && f.height)
-                            .map((f) => (
-                              <option key={f.formatId} value={f.formatId} className="bg-[#121215]">
-                                {f.height}p{f.fps && f.fps >= 48 ? f.fps : ''}
-                                {f.filesize ? ` (${formatBytes(f.filesize)})` : ''}
-                              </option>
-                            ))
-                        ) : (
-                          <>
-                            <option value="2160" className="bg-[#121215]">2160p (4K)</option>
-                            <option value="1080" className="bg-[#121215]">1080p</option>
-                            <option value="720" className="bg-[#121215]">720p</option>
-                            <option value="480" className="bg-[#121215]">480p</option>
-                          </>
-                        )}
-                      </select>
-                    )}
-
-                    <button
-                      type="button"
-                      title="Capture this item immediately"
-                      onClick={() => onEnqueue([{ item: getEffectiveItem(item), options: opts }])}
-                      className="w-7 h-7 rounded-md milled-key hover:!bg-[#FF541F] hover:!border-[#FF541F] text-[#E2DFD9] hover:text-[#0A0807] flex items-center justify-center transition-colors"
-                    >
-                      <ArrowDown size={13} weight="bold" />
-                    </button>
-                  </div>
-                </div>
+                  item={item}
+                  index={idx}
+                  checked={selectedIds.has(item.id)}
+                  baseOptions={baseOptions}
+                  override={itemOverrides[item.id]}
+                  customTitle={customTitles[item.id]}
+                  isEditing={editingId === item.id}
+                  onToggle={toggleItem}
+                  onStartEdit={startEdit}
+                  onEndEdit={endEdit}
+                  onRename={renameItem}
+                  onPatchOption={patchItemOption}
+                  onCaptureSingle={captureSingleItem}
+                />
               );
             })}
+            {range.bottomSpacerHeight > 0 && (
+              <div style={{ height: range.bottomSpacerHeight }} aria-hidden="true" />
+            )}
           </div>
         )}
 
@@ -549,3 +675,6 @@ export const StagingPicker: React.FC<StagingPickerProps> = ({
     </motion.section>
   );
 };
+
+export const StagingPicker = React.memo(StagingPickerInner);
+StagingPicker.displayName = 'StagingPicker';

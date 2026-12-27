@@ -58,7 +58,7 @@ const DEPTH_MODES: Array<{ id: ExtractionDepth; label: string; hint: string }> =
   { id: 'force-sniffer', label: 'Browser Sniffer', hint: 'Intercept JS network streams directly' },
 ];
 
-export const CommandIntake: React.FC<CommandIntakeProps> = ({
+const CommandIntakeInner: React.FC<CommandIntakeProps> = ({
   value,
   onValueChange,
   options,
@@ -432,3 +432,6 @@ export const CommandIntake: React.FC<CommandIntakeProps> = ({
     </section>
   );
 };
+
+export const CommandIntake = React.memo(CommandIntakeInner);
+CommandIntake.displayName = 'CommandIntake';

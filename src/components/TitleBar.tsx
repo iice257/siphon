@@ -16,20 +16,47 @@ import { SiphonLogo } from './SiphonLogo';
 
 interface TitleBarProps {
   snapshot: EngineSnapshot;
+  activeCount?: number;
   bridgeConnected?: boolean;
   onOpenBridgeModal?: () => void;
 }
 
-export const TitleBar: React.FC<TitleBarProps> = ({
+const ACTIVE_STATUSES = new Set(['queued', 'resolving', 'downloading', 'muxing', 'splitting']);
+
+function countActiveJobs(snapshot: EngineSnapshot): number {
+  let count = 0;
+  for (const j of snapshot.jobs) {
+    if (ACTIVE_STATUSES.has(j.status)) count++;
+  }
+  return count;
+}
+
+function areTitleBarPropsEqual(prev: TitleBarProps, next: TitleBarProps): boolean {
+  const prevActive = prev.activeCount ?? countActiveJobs(prev.snapshot);
+  const nextActive = next.activeCount ?? countActiveJobs(next.snapshot);
+  return (
+    prevActive === nextActive &&
+    prev.bridgeConnected === next.bridgeConnected &&
+    prev.onOpenBridgeModal === next.onOpenBridgeModal &&
+    prev.snapshot.version === next.snapshot.version &&
+    prev.snapshot.activeProbe?.status === next.snapshot.activeProbe?.status &&
+    prev.snapshot.activeProbe?.activeTierLabel === next.snapshot.activeProbe?.activeTierLabel &&
+    prev.snapshot.settings.downloadDir === next.snapshot.settings.downloadDir &&
+    prev.snapshot.settings.clipboardWatcherEnabled === next.snapshot.settings.clipboardWatcherEnabled &&
+    prev.snapshot.settings.minimizeToTray === next.snapshot.settings.minimizeToTray &&
+    prev.snapshot.activeSurface.miniOpen === next.snapshot.activeSurface.miniOpen
+  );
+}
+
+const TitleBarInner: React.FC<TitleBarProps> = ({
   snapshot,
+  activeCount: activeCountProp,
   bridgeConnected,
   onOpenBridgeModal,
 }) => {
   const client = getSiphonClient();
   const isDesktop = isDesktopRuntime();
-  const activeCount = snapshot.jobs.filter((j) =>
-    ['queued', 'resolving', 'downloading', 'muxing', 'splitting'].includes(j.status)
-  ).length;
+  const activeCount = activeCountProp ?? countActiveJobs(snapshot);
   const isProbing = snapshot.activeProbe?.status === 'probing';
 
   const toggleClipboardWatch = () => {
@@ -171,3 +198,6 @@ export const TitleBar: React.FC<TitleBarProps> = ({
     </header>
   );
 };
+
+export const TitleBar = React.memo(TitleBarInner, areTitleBarPropsEqual);
+TitleBar.displayName = 'TitleBar';

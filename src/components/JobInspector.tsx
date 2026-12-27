@@ -26,7 +26,42 @@ interface JobInspectorProps {
   onReDownload: (jobId: string, override: Partial<DownloadOptions>) => void;
 }
 
-export const JobInspector: React.FC<JobInspectorProps> = ({
+function areJobInspectorPropsEqual(prev: JobInspectorProps, next: JobInspectorProps): boolean {
+  if (
+    prev.onClose !== next.onClose ||
+    prev.onOpenFile !== next.onOpenFile ||
+    prev.onRevealFolder !== next.onRevealFolder ||
+    prev.onCopyText !== next.onCopyText ||
+    prev.onOpenUrl !== next.onOpenUrl ||
+    prev.onReDownload !== next.onReDownload
+  ) {
+    return false;
+  }
+
+  const a = prev.job;
+  const b = next.job;
+  if (a === b) return true;
+
+  return (
+    a.id === b.id &&
+    a.status === b.status &&
+    a.title === b.title &&
+    a.uploader === b.uploader &&
+    a.platform === b.platform &&
+    a.thumbnail === b.thumbnail &&
+    a.duration === b.duration &&
+    a.tier === b.tier &&
+    a.discoveredVia === b.discoveredVia &&
+    a.sourceUrl === b.sourceUrl &&
+    a.totalBytes === b.totalBytes &&
+    a.options.outputMode === b.options.outputMode &&
+    a.outputPaths.length === b.outputPaths.length &&
+    a.traceLog.length === b.traceLog.length &&
+    a.traceLog[a.traceLog.length - 1] === b.traceLog[b.traceLog.length - 1]
+  );
+}
+
+const JobInspectorInner: React.FC<JobInspectorProps> = ({
   job,
   onClose,
   onOpenFile,
@@ -262,3 +297,6 @@ export const JobInspector: React.FC<JobInspectorProps> = ({
     </motion.aside>
   );
 };
+
+export const JobInspector = React.memo(JobInspectorInner, areJobInspectorPropsEqual);
+JobInspector.displayName = 'JobInspector';
