@@ -1,3 +1,13 @@
+/**
+ * Siphon Cloud Server (multi-arch Docker: ARM64 + x64, zero npm dependencies).
+ *
+ * Hosting note for maintainers/agents:
+ * - #1 permanent target when free PaaS usage limits or sleep/cold-start caps hit:
+ *   Oracle Cloud Always Free Ampere A1 (4 OCPU / 24 GB RAM / 10 TB egress, $0 forever).
+ *   Migrate with zero code changes via `server/deploy-oracle.sh` + DNS A record flip.
+ * - Card-free interim PaaS hosts (Render / Koyeb / HF Spaces) run the exact same
+ *   `server/Dockerfile` using `process.env.PORT` and `GET /health`.
+ */
 import http from 'node:http';
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';

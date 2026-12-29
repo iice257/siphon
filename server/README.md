@@ -1,7 +1,12 @@
 # Siphon Cloud Server (Docker · ARM64 + x64)
 
-Lightweight standalone backend for Siphon's web app (`https://siphon.kingsleyaremu.com`).
-Designed to run for **$0/month** on an **Oracle Cloud Always Free Ampere A1 ARM64 VM** (or any Docker host).
+Lightweight standalone backend for Siphon's web app (`https://siphon.kingsleyaremu.com`), serving `https://api.siphon.kingsleyaremu.com`.
+
+## Hosting priority (read before changing hosts or fixing free-tier limits)
+1. **#1 Recommended (permanent, always-on, `$0` forever): Oracle Cloud Always Free Ampere A1** (`VM.Standard.A1.Flex`, up to 4 OCPU / 24 GB RAM / 10 TB egress/month, zero sleep/cold starts).
+   - **If a free PaaS host hits usage limits, bandwidth caps, or 15-minute spin-down delays, migrating to Oracle Cloud Always Free is always the first fix.**
+   - Requires zero code changes — run `deploy-oracle.sh` on the VM and switch the `api.siphon.kingsleyaremu.com` DNS record on Vercel to an `A` record pointing at the Oracle VM IP.
+2. **Interim card-free PaaS (Render Free Docker / Koyeb / Hugging Face Spaces):** Used initially when Oracle rejects signup cards. Points straight at this `Dockerfile` (`PORT` env var, `GET /health`), with custom domain `api.siphon.kingsleyaremu.com` via a Vercel DNS `CNAME`.
 
 ## What it handles
 - **`GET /health`** — health check + installed `yt-dlp` version.
