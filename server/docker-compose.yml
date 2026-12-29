@@ -1,0 +1,34 @@
+services:
+  siphon-cloud:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: siphon-cloud
+    restart: unless-stopped
+    environment:
+      - PORT=8787
+      - HOST=0.0.0.0
+      - CORS_ORIGIN=${CORS_ORIGIN:-*}
+      - SIPHON_PROXY_SECRET=${SIPHON_PROXY_SECRET}
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: siphon-caddy
+    restart: unless-stopped
+    depends_on:
+      - siphon-cloud
+    environment:
+      - SIPHON_API_DOMAIN=${SIPHON_API_DOMAIN:-api.siphon.kingsleyaremu.com}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

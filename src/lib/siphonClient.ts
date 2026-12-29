@@ -19,6 +19,11 @@ import {
   extractUrlsFromText,
   isDirectMediaUrl,
 } from '@shared/urlUtils';
+import {
+  claimPairCodeOnCloud,
+  downloadResolvedCloudItem,
+  resolveUrlOnCloud,
+} from './cloudDownloader';
 
 export interface BridgeConnectionConfig {
   url: string;
@@ -27,7 +32,18 @@ export interface BridgeConnectionConfig {
   lastError?: string;
 }
 
+export interface WaitingPcLink {
+  id: string;
+  url: string;
+  title: string;
+  site: string;
+  isSong: boolean;
+  options?: Partial<DownloadOptions>;
+  addedAt: number;
+}
+
 const BRIDGE_STORAGE_KEY = 'siphon.webBridge.v1';
+const WAITING_QUEUE_KEY = 'siphon.waitingQueue.v1';
 
 export function loadBridgeConfig(): BridgeConnectionConfig {
   try {
@@ -54,15 +70,29 @@ export function saveBridgeConfig(cfg: Pick<BridgeConnectionConfig, 'url' | 'toke
   }
 }
 
+export function loadWaitingQueue(): WaitingPcLink[] {
+  try {
+    const raw = localStorage.getItem(WAITING_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as WaitingPcLink[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveWaitingQueue(items: WaitingPcLink[]): void {
+  try {
+    localStorage.setItem(WAITING_QUEUE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore
+  }
+}
+
 export function isDesktopRuntime(): boolean {
   return typeof window !== 'undefined' && Boolean(window.siphon);
 }
 
-/**
- * Web Companion adapter used when Siphon runs on Vercel / in a regular browser.
- * - When paired with a running Siphon Desktop Bridge (url + bearer token), proxies live snapshots & commands.
- * - When unpaired, offers direct-link inspection & browser download fallback + desktop installer guidance.
- */
 export function applyJobProgressDeltas(
   snapshot: EngineSnapshot,
   deltas: readonly JobProgressDelta[]
@@ -119,26 +149,36 @@ function formatBridgeConnectionError(cleanUrl: string, rawErr: unknown): string 
       (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1));
 
   if (/abort|timeout/i.test(msg)) {
-    return 'Connection timed out. Make sure Siphon Desktop is open and its Remote HTTPS Tunnel is online.';
+    return 'Your PC did not answer in time. Make sure Siphon is open on your PC.';
   }
   if (isHttpsPage && isHttpTarget && !isLoopback) {
-    return 'Browsers block plain http:// bridges from https:// (Mixed Content). Start the Remote HTTPS Tunnel in Siphon Desktop Settings and use its https:// link.';
+    return 'Browsers block plain http:// links from https://. Open Link a phone inside Siphon on your PC and scan its QR code.';
   }
   if (isLoopback && isMobileOrTablet) {
-    return '127.0.0.1 only works on the same Windows PC running Siphon. Turn on Remote HTTPS Tunnel in Siphon Desktop Settings and scan its QR code or open the Magic Pair Link on this device.';
+    return '127.0.0.1 only works on the same PC. Open Link a phone in Siphon on your PC and scan the QR code or type the 6-character code.';
   }
   if (isLoopback) {
-    return 'Could not reach Siphon on 127.0.0.1. If you are on the same Windows PC, make sure Siphon Desktop is running. From another device (iPad/phone), use the Remote HTTPS Tunnel link in Siphon Settings.';
+    return 'Could not reach Siphon on this PC. Make sure the Siphon app is open.';
   }
   if (/load failed|failed to fetch|networkerror/i.test(msg)) {
-    return 'Could not reach that bridge URL. Verify the Remote HTTPS Tunnel is running in Siphon Desktop Settings and check the URL.';
+    return 'Could not reach your PC right now. Check that Siphon is open on your PC.';
   }
-  return msg || 'Unable to reach Siphon Desktop Bridge';
+  return msg || 'Could not reach your PC.';
 }
 
+/**
+ * Web Companion & Standalone Cloud adapter used when Siphon runs in any browser.
+ * - Standalone: saves direct media URLs + cloud-supported sites (TikTok, Instagram, X,
+ *   SoundCloud, Spotify, Twitch) straight to the device, with Mediabunny HLS assembly.
+ * - Paired with Home PC: proxies live snapshots, YouTube/any-site captures, and downloads
+ *   finished files directly to this phone/iPad/browser.
+ * - Offline PC Queue: holds links while your PC is asleep and dispatches them automatically
+ *   when your PC comes back online.
+ */
 export class WebCompanionClient implements SiphonBridgeApi {
   private listeners = new Set<(snap: EngineSnapshot) => void>();
   private progressListeners = new Set<(deltas: JobProgressDelta[]) => void>();
+  private waitingListeners = new Set<(items: WaitingPcLink[]) => void>();
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private pollInFlight = false;
   private pollAbort: AbortController | null = null;
@@ -148,15 +188,18 @@ export class WebCompanionClient implements SiphonBridgeApi {
   private readonly pollIntervalMs = 1200;
   private readonly pollTimeoutMs = 5000;
   private bridgeCfg: BridgeConnectionConfig = loadBridgeConfig();
+  private waitingQueue: WaitingPcLink[] = loadWaitingQueue();
+  private localAborts = new Map<string, AbortController>();
+  private localBlobUrls = new Map<string, { url: string; filename: string }>();
   private snapshot: EngineSnapshot;
 
   constructor() {
     this.snapshot = {
-      version: '1.0.0',
+      version: '2.0.0',
       platform: 'web-companion',
       activeSurface: { workspaceOpen: true, miniOpen: false },
       settings: {
-        downloadDir: '~/Downloads/Siphon (Desktop App)',
+        downloadDir: 'This device Downloads',
         maxConcurrentDownloads: 3,
         activePresetId: DEFAULT_PRESETS[0].id,
         presets: DEFAULT_PRESETS.map((p) => ({ ...p, options: { ...p.options } })),
@@ -176,9 +219,9 @@ export class WebCompanionClient implements SiphonBridgeApi {
         bridgeToken: '',
       },
       health: {
-        ytDlp: { available: false, path: 'Desktop required', version: 'Desktop .exe', bundled: true },
-        ffmpeg: { available: false, path: 'Desktop required', version: 'Desktop .exe', bundled: true },
-        ffprobe: { available: false, path: 'Desktop required', version: 'Desktop .exe', bundled: true },
+        ytDlp: { available: false, path: 'Desktop required', version: 'Cloud + PC', bundled: true },
+        ffmpeg: { available: false, path: 'Desktop required', version: 'Mediabunny', bundled: true },
+        ffprobe: { available: false, path: 'Desktop required', version: 'Cloud + PC', bundled: true },
         snifferReady: false,
       },
       activeProbe: null,
@@ -189,6 +232,73 @@ export class WebCompanionClient implements SiphonBridgeApi {
 
   public getBridgeState(): BridgeConnectionConfig {
     return { ...this.bridgeCfg };
+  }
+
+  public hasSavedBridge(): boolean {
+    return Boolean(this.bridgeCfg.token && this.bridgeCfg.url);
+  }
+
+  public getWaitingQueue(): WaitingPcLink[] {
+    return [...this.waitingQueue];
+  }
+
+  public onWaitingQueue(listener: (items: WaitingPcLink[]) => void): () => void {
+    this.waitingListeners.add(listener);
+    return () => {
+      this.waitingListeners.delete(listener);
+    };
+  }
+
+  private emitWaiting(): void {
+    saveWaitingQueue(this.waitingQueue);
+    const copy = [...this.waitingQueue];
+    for (const l of this.waitingListeners) l(copy);
+  }
+
+  public queueForSleepingPc(url: string, options?: Partial<DownloadOptions>): WaitingPcLink {
+    const site = classifyPlatform(url);
+    const isSong = /spotify|soundcloud|music\.youtube|music\.apple/i.test(url);
+    const entry: WaitingPcLink = {
+      id: `wait_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      url,
+      title: `${site} ${isSong ? 'song' : 'video'}`,
+      site,
+      isSong,
+      options,
+      addedAt: Date.now(),
+    };
+    this.waitingQueue = [entry, ...this.waitingQueue];
+    this.emitWaiting();
+    return entry;
+  }
+
+  public removeWaitingItem(id: string): void {
+    this.waitingQueue = this.waitingQueue.filter((w) => w.id !== id);
+    this.emitWaiting();
+  }
+
+  private async flushWaitingQueue(): Promise<void> {
+    if (!this.bridgeCfg.connected || this.waitingQueue.length === 0) return;
+    const pending = [...this.waitingQueue];
+    this.waitingQueue = [];
+    this.emitWaiting();
+    for (const item of pending) {
+      try {
+        await this.quickGrab({ input: item.url, options: item.options, fromSurface: 'bridge' });
+      } catch {
+        // Put back if dispatch failed
+        this.waitingQueue = [...this.waitingQueue, item];
+        this.emitWaiting();
+      }
+    }
+  }
+
+  public async connectWithPairCode(code: string): Promise<{ ok: boolean; error?: string }> {
+    const claimed = await claimPairCodeOnCloud(code);
+    if (!claimed.ok || !claimed.bridgeUrl || !claimed.token) {
+      return { ok: false, error: claimed.error || 'Could not link with that code.' };
+    }
+    return this.connectBridge(claimed.bridgeUrl, claimed.token);
   }
 
   public async connectBridge(url: string, token: string): Promise<{ ok: boolean; error?: string }> {
@@ -217,8 +327,8 @@ export class WebCompanionClient implements SiphonBridgeApi {
       if (!res.ok) {
         const err =
           res.status === 401
-            ? 'Invalid pairing token. Copy the current token or Magic Pair Link from Siphon Desktop Settings.'
-            : `Bridge rejected connection (HTTP ${res.status})`;
+            ? 'That link expired. Open Link a phone on your PC for a fresh code.'
+            : `Your PC rejected the connection (HTTP ${res.status}).`;
         this.bridgeCfg.lastError = err;
         return { ok: false, error: err };
       }
@@ -229,6 +339,7 @@ export class WebCompanionClient implements SiphonBridgeApi {
       this.snapshot = remoteSnap;
       this.emit();
       this.startPolling();
+      void this.flushWaitingQueue();
       return { ok: true };
     } catch (e) {
       const err = formatBridgeConnectionError(cleanUrl, e);
@@ -355,6 +466,190 @@ export class WebCompanionClient implements SiphonBridgeApi {
     for (const l of this.listeners) l(copy);
   }
 
+  private updateLocalJob(jobId: string, patch: Partial<DownloadJob>): void {
+    this.snapshot = {
+      ...this.snapshot,
+      jobs: this.snapshot.jobs.map((j) => (j.id === jobId ? { ...j, ...patch } : j)),
+    };
+    this.emit();
+  }
+
+  private async runStandaloneDownload(
+    url: string,
+    options?: Partial<DownloadOptions>
+  ): Promise<{ queuedCount: number; openedPicker: boolean; error?: string }> {
+    const jobId = `cloud_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const preferAudio = options?.outputMode === 'audio-only';
+    const platform = classifyPlatform(url);
+    const direct = isDirectMediaUrl(url);
+    const ctrl = new AbortController();
+    this.localAborts.set(jobId, ctrl);
+
+    const baseOpts: DownloadOptions = {
+      ...DEFAULT_PRESETS[0].options,
+      ...(options || {}),
+    };
+
+    const initialTitle = direct.isDirect
+      ? decodeURIComponent(new URL(url).pathname.split('/').pop() || 'Direct media')
+      : `${platform} ${preferAudio ? 'song' : 'video'}`;
+
+    const job: DownloadJob = {
+      id: jobId,
+      sourceUrl: url,
+      downloadUrl: url,
+      canonicalUrl: canonicalizeUrl(url),
+      title: initialTitle,
+      platform,
+      tier: direct.isDirect ? 'tier1-direct' : 'tier1-ytdlp',
+      discoveredVia: direct.isDirect ? 'Direct file' : 'Siphon Cloud',
+      options: baseOpts,
+      status: 'resolving',
+      phaseLabel: 'Checking link...',
+      progress: 4,
+      outputDir: 'Downloads',
+      outputPaths: [],
+      traceLog: [],
+      createdAt: Date.now(),
+      startedAt: Date.now(),
+    };
+
+    this.snapshot = {
+      ...this.snapshot,
+      jobs: [job, ...this.snapshot.jobs],
+    };
+    this.emit();
+
+    const finishStandalone = async () => {
+      try {
+        if (direct.isDirect) {
+          const res = await downloadResolvedCloudItem({
+            resolved: {
+              status: 'ok',
+              delivery: 'direct',
+              title: initialTitle,
+              site: platform,
+              filename: initialTitle,
+              ext: direct.ext || 'mp4',
+              isAudioOnly: direct.kind === 'audio',
+              downloadUrl: url,
+            },
+            preferAudioOnly: preferAudio,
+            signal: ctrl.signal,
+            onProgress: (p) => {
+              this.updateLocalJob(jobId, {
+                status: 'downloading',
+                progress: p.percent,
+                phaseLabel: p.phase,
+                downloadedBytes: p.downloadedBytes,
+                totalBytes: p.totalBytes,
+                speedBytesPerSec: p.speedBytesPerSec,
+                etaSeconds: p.etaSeconds,
+              });
+            },
+          });
+          this.localBlobUrls.set(jobId, { url: res.blobUrl, filename: res.filename });
+          this.updateLocalJob(jobId, {
+            status: 'completed',
+            progress: 100,
+            phaseLabel: 'Saved',
+            primaryFilePath: res.filename,
+            outputPaths: [res.filename],
+            totalBytes: res.sizeBytes,
+            downloadedBytes: res.sizeBytes,
+            completedAt: Date.now(),
+          });
+          return;
+        }
+
+        const resolved = await resolveUrlOnCloud(url, preferAudio ? 'audio' : 'video', ctrl.signal);
+        if (resolved.status !== 'ok') {
+          this.updateLocalJob(jobId, {
+            status: 'failed',
+            phaseLabel: resolved.status === 'pc_required' ? 'Needs your PC' : 'Could not save',
+            error: resolved.message || 'Could not save this link from the cloud.',
+          });
+          return;
+        }
+
+        this.updateLocalJob(jobId, {
+          title: resolved.title || initialTitle,
+          platform: resolved.site || platform,
+          thumbnail: resolved.thumbnail,
+          duration: resolved.duration,
+          isAudioOnly: resolved.isAudioOnly,
+          status: 'downloading',
+          phaseLabel: 'Downloading',
+          progress: 8,
+        });
+
+        const dl = await downloadResolvedCloudItem({
+          resolved,
+          preferAudioOnly: preferAudio,
+          signal: ctrl.signal,
+          onProgress: (p) => {
+            this.updateLocalJob(jobId, {
+              status: 'downloading',
+              progress: p.percent,
+              phaseLabel: p.phase,
+              downloadedBytes: p.downloadedBytes,
+              totalBytes: p.totalBytes,
+              speedBytesPerSec: p.speedBytesPerSec,
+              etaSeconds: p.etaSeconds,
+            });
+          },
+        });
+
+        this.localBlobUrls.set(jobId, { url: dl.blobUrl, filename: dl.filename });
+        this.updateLocalJob(jobId, {
+          status: 'completed',
+          progress: 100,
+          phaseLabel: 'Saved',
+          primaryFilePath: dl.filename,
+          outputPaths: [dl.filename],
+          totalBytes: dl.sizeBytes,
+          downloadedBytes: dl.sizeBytes,
+          completedAt: Date.now(),
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          this.updateLocalJob(jobId, {
+            status: 'canceled',
+            phaseLabel: 'Stopped',
+          });
+        } else {
+          // If direct CORS blocked browser fetch, open direct link cleanly in a new tab
+          if (direct.isDirect) {
+            const a = document.createElement('a');
+            a.href = url;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.download = initialTitle;
+            a.click();
+            this.updateLocalJob(jobId, {
+              status: 'completed',
+              progress: 100,
+              phaseLabel: 'Opened in browser',
+              primaryFilePath: initialTitle,
+              completedAt: Date.now(),
+            });
+            return;
+          }
+          this.updateLocalJob(jobId, {
+            status: 'failed',
+            phaseLabel: 'Failed',
+            error: err instanceof Error ? err.message : 'Download failed.',
+          });
+        }
+      } finally {
+        this.localAborts.delete(jobId);
+      }
+    };
+
+    void finishStandalone();
+    return { queuedCount: 1, openedPicker: false };
+  }
+
   async getSnapshot(): Promise<EngineSnapshot> {
     if (this.bridgeCfg.token && !this.bridgeCfg.connected) {
       await this.connectBridge(this.bridgeCfg.url, this.bridgeCfg.token);
@@ -405,7 +700,7 @@ export class WebCompanionClient implements SiphonBridgeApi {
           title: decodeURIComponent(new URL(u).pathname.split('/').pop() || 'Direct Media'),
           platform: classifyPlatform(u),
           tier: 'tier1-direct' as const,
-          discoveredVia: `Direct ${direct.ext?.toUpperCase() || 'media'} URL (Browser Companion)`,
+          discoveredVia: `Direct ${direct.ext?.toUpperCase() || 'media'} file`,
           formats: [
             {
               formatId: 'direct-source',
@@ -426,17 +721,17 @@ export class WebCompanionClient implements SiphonBridgeApi {
       inputRaw: req.input,
       inputUrls: urls,
       status: items.length > 0 ? 'completed' : 'failed',
-      activeTierLabel: items.length > 0 ? 'Direct URL' : 'Desktop Engine Required',
+      activeTierLabel: items.length > 0 ? 'Direct file' : 'Needs your PC',
       progressMessage:
         items.length > 0
-          ? `Found ${items.length} direct media URL(s). Connect Siphon Desktop Bridge for yt-dlp, 1-hop scanning, muxing & track splitting.`
-          : 'Social media (X, TikTok, YouTube), 1-hop crawling, and FFmpeg track splitting run in Siphon Desktop. Launch Siphon.exe or pair the Desktop Bridge above.',
+          ? `Found ${items.length} file${items.length > 1 ? 's' : ''}.`
+          : 'Link your PC to inspect full pages and playlists.',
       items,
       errors:
         items.length === 0
-          ? [{ url: urls[0] || req.input, message: 'Connect Siphon Desktop Bridge or open Siphon.exe for full 3-tier extraction.' }]
+          ? [{ url: urls[0] || req.input, message: 'Link your PC or open Siphon on desktop.' }]
           : [],
-      traceLog: ['[Web Companion] Direct URL scanner active. Pair Desktop Bridge to unlock full 3-tier yt-dlp + FFmpeg + Chromium Sniffer engine.'],
+      traceLog: [],
       createdAt: Date.now(),
       completedAt: Date.now(),
     };
@@ -469,23 +764,12 @@ export class WebCompanionClient implements SiphonBridgeApi {
       return (await res.json()) as { queuedCount: number; openedPicker: boolean; error?: string };
     }
 
-    const batch = await this.inspectInput({ input: req.input });
-    if (batch.items.length > 0) {
-      for (const item of batch.items) {
-        const a = document.createElement('a');
-        a.href = item.downloadUrl;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        a.download = item.title;
-        a.click();
-      }
-      return { queuedCount: batch.items.length, openedPicker: false };
+    const urls = extractUrlsFromText(req.input);
+    const targetUrl = urls[0] || req.input.trim();
+    if (!targetUrl) {
+      return { queuedCount: 0, openedPicker: false, error: "That isn't a link." };
     }
-    return {
-      queuedCount: 0,
-      openedPicker: false,
-      error: 'Connect Siphon Desktop Bridge or use Siphon.exe for full 3-tier video extraction.',
-    };
+    return this.runStandaloneDownload(targetUrl, req.options);
   }
 
   async enqueueItems(items: EnqueueItemRequest[]): Promise<DownloadJob[]> {
@@ -500,7 +784,6 @@ export class WebCompanionClient implements SiphonBridgeApi {
         body: JSON.stringify(items),
       });
       if (res.status === 404) {
-        // Clean fallback for older Siphon desktop bridge builds without batch /api/enqueue
         for (const req of items) {
           await this.quickGrab({ input: req.item.downloadUrl, options: req.options });
         }
@@ -512,12 +795,18 @@ export class WebCompanionClient implements SiphonBridgeApi {
       return (await res.json()) as DownloadJob[];
     }
     for (const req of items) {
-      window.open(req.item.downloadUrl, '_blank', 'noopener,noreferrer');
+      await this.runStandaloneDownload(req.item.downloadUrl, req.options);
     }
     return [];
   }
 
   async cancelJob(jobId: string): Promise<void> {
+    const localAbort = this.localAborts.get(jobId);
+    if (localAbort) {
+      localAbort.abort();
+      this.localAborts.delete(jobId);
+      return;
+    }
     if (this.bridgeCfg.connected) {
       await fetch(`${this.bridgeCfg.url}/api/cancel/${encodeURIComponent(jobId)}`, {
         method: 'POST',
@@ -536,9 +825,23 @@ export class WebCompanionClient implements SiphonBridgeApi {
         },
         body: JSON.stringify({ overrideOptions }),
       });
+      return;
+    }
+    const existing = this.snapshot.jobs.find((j) => j.id === jobId);
+    if (existing) {
+      await this.runStandaloneDownload(existing.sourceUrl, {
+        ...existing.options,
+        ...(overrideOptions || {}),
+      });
     }
   }
+
   async removeJob(jobId: string): Promise<void> {
+    const savedBlob = this.localBlobUrls.get(jobId);
+    if (savedBlob) {
+      URL.revokeObjectURL(savedBlob.url);
+      this.localBlobUrls.delete(jobId);
+    }
     if (this.bridgeCfg.connected) {
       await fetch(`${this.bridgeCfg.url}/api/remove/${encodeURIComponent(jobId)}`, {
         method: 'POST',
@@ -548,6 +851,7 @@ export class WebCompanionClient implements SiphonBridgeApi {
     this.snapshot.jobs = this.snapshot.jobs.filter((j) => j.id !== jobId);
     this.emit();
   }
+
   async clearFinishedJobs(): Promise<void> {
     if (this.bridgeCfg.connected) {
       await fetch(`${this.bridgeCfg.url}/api/clear-finished`, {
@@ -558,12 +862,18 @@ export class WebCompanionClient implements SiphonBridgeApi {
     this.snapshot.jobs = [];
     this.emit();
   }
-  async cancelAllActive(): Promise<void> {}
+
+  async cancelAllActive(): Promise<void> {
+    for (const ctrl of this.localAborts.values()) ctrl.abort();
+    this.localAborts.clear();
+  }
+
   async updateSettings(patch: Partial<AppSettings>): Promise<AppSettings> {
     this.snapshot.settings = { ...this.snapshot.settings, ...patch };
     this.emit();
     return this.snapshot.settings;
   }
+
   async pickDownloadDirectory(): Promise<string | null> {
     return null;
   }
@@ -574,7 +884,22 @@ export class WebCompanionClient implements SiphonBridgeApi {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
   async clearSiphonSessionCookies(): Promise<void> {}
+
   async openFile(filePath: string): Promise<{ ok: boolean; error?: string }> {
+    // Check local in-browser downloaded blobs first
+    for (const [id, entry] of this.localBlobUrls.entries()) {
+      const job = this.snapshot.jobs.find((j) => j.id === id);
+      if (job && (job.primaryFilePath === filePath || entry.filename === filePath)) {
+        const a = document.createElement('a');
+        a.href = entry.url;
+        a.download = entry.filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        return { ok: true };
+      }
+    }
+
     if (this.bridgeCfg.connected) {
       const job = this.snapshot.jobs.find(
         (j) =>
@@ -596,13 +921,11 @@ export class WebCompanionClient implements SiphonBridgeApi {
         return { ok: true };
       }
     }
-    return { ok: false, error: 'Pair with Siphon Desktop Bridge to save files onto this device.' };
+    return { ok: false, error: 'File was already saved to your browser Downloads folder.' };
   }
+
   async revealInFolder(filePath: string): Promise<{ ok: boolean; error?: string }> {
-    if (this.bridgeCfg.connected) {
-      return this.openFile(filePath);
-    }
-    return { ok: false, error: 'Available in Siphon Desktop' };
+    return this.openFile(filePath);
   }
   async openDownloadsFolder(): Promise<void> {}
   async updateYtDlp(): Promise<{ ok: boolean; version?: string; error?: string }> {

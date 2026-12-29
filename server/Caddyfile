@@ -1,0 +1,7 @@
+{$SIPHON_API_DOMAIN:api.siphon.kingsleyaremu.com} {
+  encode zstd gzip
+
+  reverse_proxy siphon-cloud:8787 {
+    flush_interval -1
+  }
+}
