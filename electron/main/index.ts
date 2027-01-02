@@ -178,7 +178,7 @@ function createWorkspaceWindow(): BrowserWindow {
     minHeight: 600,
     show: false,
     frame: false,
-    backgroundColor: '#0B0C0E',
+    backgroundColor: '#FFFFFF',
     title: 'Siphon',
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
@@ -242,8 +242,8 @@ function createMiniWindow(): BrowserWindow {
   }
 
   const workArea = screen.getPrimaryDisplay().workArea;
-  const width = 436;
-  const height = 108;
+  const width = 412;
+  const height = 204;
   let x = Math.round(workArea.x + workArea.width - width - 24);
   let y = Math.round(workArea.y + workArea.height - height - 24);
 
@@ -333,7 +333,7 @@ function setMiniExpanded(expanded: boolean): void {
   if (!miniWin || miniWin.isDestroyed()) return;
   const [curX, curY] = miniWin.getPosition();
   const [curW, curH] = miniWin.getSize();
-  const targetH = expanded ? 344 : 108;
+  const targetH = expanded ? 380 : 204;
   if (curH === targetH) return;
 
   // Anchor bottom edge so the pill grows upward smoothly above the Windows taskbar

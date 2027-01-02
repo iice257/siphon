@@ -395,7 +395,11 @@ export async function updateYtDlpBinary(targetDir: string): Promise<{
   const url =
     process.platform === 'win32'
       ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe'
-      : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+      : process.platform === 'darwin'
+        ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos'
+        : process.arch === 'arm64'
+          ? 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux_aarch64'
+          : 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux';
 
   const tmpPath = path.join(targetDir, `yt-dlp.download${ext}`);
   const finalPath = path.join(targetDir, `yt-dlp${ext}`);

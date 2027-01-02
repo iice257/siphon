@@ -1,18 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ArrowDown,
   ArrowsOutSimple,
-  CaretDown,
-  CaretUp,
-  Clipboard,
-  FolderOpen,
-  StopCircle,
+  ClipboardText,
+  DownloadSimple,
+  LinkSimple,
   X,
 } from '@phosphor-icons/react';
 import type { EngineSnapshot } from '@shared/types';
+import { checkLink, formatFriendlyEta } from '@shared/linkCheck';
 import { extractUrlsFromText } from '@shared/urlUtils';
 import { getSiphonClient } from '@/lib/siphonClient';
-import { SiphonLogo } from './SiphonLogo';
+import { PaintCanvas } from './PaintCanvas';
 
 interface MiniDropBoxProps {
   snapshot: EngineSnapshot;
@@ -24,63 +22,57 @@ export const MiniDropBox: React.FC<MiniDropBoxProps> = ({ snapshot }) => {
   const client = getSiphonClient();
   const [input, setInput] = useState('');
   const [isDragOver, setIsDragOver] = useState(false);
-  const [expanded, setExpanded] = useState(false);
   const [statusFlash, setStatusFlash] = useState<string | null>(null);
+  const [kick, setKick] = useState(0);
 
   const activeJobs = snapshot.jobs.filter((j) => ACTIVE_STATUSES.has(j.status));
-  const recentJobs = snapshot.jobs.slice(0, 4);
-  const activePreset =
-    snapshot.settings.presets.find((p) => p.id === snapshot.settings.activePresetId) ||
-    snapshot.settings.presets[0];
-  const isProbing = snapshot.activeProbe?.status === 'probing';
   const leadActive = activeJobs[0];
+  const latestDone = snapshot.jobs.find((j) => j.status === 'completed');
 
   useEffect(() => {
     document.body.classList.add('surface-mini');
     return () => document.body.classList.remove('surface-mini');
   }, []);
 
-  useEffect(() => {
-    client.setMiniExpanded(expanded).catch(() => {});
-  }, [expanded, client]);
-
   const flash = (msg: string) => {
     setStatusFlash(msg);
-    window.setTimeout(() => setStatusFlash(null), 2800);
+    window.setTimeout(() => setStatusFlash(null), 2600);
   };
+
+  const verdict = checkLink(input, { hasDesktopEngine: true });
 
   const triggerGrab = async (raw: string) => {
     const urls = extractUrlsFromText(raw);
     if (urls.length === 0) {
-      flash('No valid video or music URL');
+      flash("That isn't a link");
       return;
     }
     setInput('');
+    setKick((k) => k + 1);
     const res = await client.quickGrab({ input: raw, fromSurface: 'mini' });
     if (res.error) {
-      flash(res.error.slice(0, 52));
+      flash(res.error.slice(0, 48));
     } else if (res.openedPicker) {
-      flash('Multiple tracks found — opened picker');
-    } else if (res.queuedCount > 0) {
-      flash(`Capturing (${activePreset?.name || 'Active Preset'})`);
+      flash('Pick which videos you want');
     }
   };
 
-  const cyclePreset = () => {
-    const list = snapshot.settings.presets;
-    if (list.length < 2) return;
-    const idx = list.findIndex((p) => p.id === snapshot.settings.activePresetId);
-    const next = list[(idx + 1) % list.length];
-    client.updateSettings({ activePresetId: next.id });
-    flash(`Preset: ${next.name}`);
-  };
-
-  const handlePasteClick = async () => {
+  const handlePrimaryAction = async () => {
+    if (verdict.kind === 'ok' && input.trim()) {
+      await triggerGrab(input);
+      return;
+    }
     const clip = await client.readClipboardText();
     if (clip.trim()) {
-      await triggerGrab(clip);
+      const clipVerdict = checkLink(clip, { hasDesktopEngine: true });
+      if (clipVerdict.kind === 'ok') {
+        await triggerGrab(clip);
+      } else {
+        setInput(clip.trim());
+        flash("That isn't a link");
+      }
     } else {
-      flash('Clipboard is empty');
+      flash('Copy a link first');
     }
   };
 
@@ -90,15 +82,18 @@ export const MiniDropBox: React.FC<MiniDropBoxProps> = ({ snapshot }) => {
     const dropped =
       e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain') || '';
     if (dropped.trim()) {
-      triggerGrab(dropped);
+      void triggerGrab(dropped);
     }
   };
 
-  const placeholderText = isDragOver
-    ? 'Drop link to capture...'
-    : isProbing
-      ? `${snapshot.activeProbe?.activeTierLabel || 'Probing'} · ${snapshot.activeProbe?.progressMessage || 'Scanning...'}`
-      : statusFlash || 'Drop or paste any link (instant capture)...';
+  const paintLevel = leadActive
+    ? Math.max(12, Math.min(100, 8 + leadActive.progress * 0.92))
+    : latestDone && Date.now() - (latestDone.completedAt || 0) < 8000
+      ? 100
+      : 28;
+
+  const isRecentlyDone =
+    !leadActive && latestDone && Date.now() - (latestDone.completedAt || 0) < 8000;
 
   return (
     <div
@@ -111,157 +106,120 @@ export const MiniDropBox: React.FC<MiniDropBoxProps> = ({ snapshot }) => {
       className="w-full h-full p-1.5 select-none bg-transparent flex flex-col"
     >
       <div
-        className={`flex-1 rounded-[18px] p-[3px] transition-all duration-200 ${
+        className={`relative flex-1 rounded-[24px] bg-white overflow-hidden flex flex-col justify-between p-3.5 transition-shadow ${
           isDragOver
-            ? 'bg-[#FF541F]/45 border border-[#FF541F]'
-            : 'bg-[#17171A]/95 border border-white/[0.14]'
-        } shadow-[0_20px_44px_-10px_rgba(0,0,0,0.9)] flex flex-col overflow-hidden`}
+            ? 'shadow-[0_0_0_3px_#1D28E0,0_18px_40px_-14px_rgba(16,20,107,0.45)]'
+            : 'shadow-[0_0_0_1.5px_rgba(16,20,107,0.16),0_18px_40px_-14px_rgba(16,20,107,0.38)]'
+        }`}
       >
-        <div className="flex-1 rounded-[15px] bg-[#0B0B0D]/98 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] flex flex-col overflow-hidden">
-          {/* Top Machined Bezel */}
-          <div className="drag-region px-3 pt-2 pb-1 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <SiphonLogo size={17} className="shrink-0" />
-              <span className="font-display text-[11.5px] font-extrabold tracking-[0.1em] uppercase text-[#F2F0EC]">
-                Siphon
-              </span>
-              <button
-                type="button"
-                onClick={cyclePreset}
-                title="Click to cycle active Capture preset"
-                className="no-drag font-mono text-[9.5px] px-2 py-0.5 rounded-full bg-[#FF541F]/14 hover:bg-[#FF541F]/24 border border-[#FF541F]/35 text-[#FF8C66] truncate max-w-[162px] transition-colors"
-              >
-                {activePreset?.name || '1080p MP4'}
-              </button>
-            </div>
+        <PaintCanvas level={paintLevel} kickSignal={kick} />
 
-            <div className="no-drag flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                title={expanded ? 'Collapse Drop-Box' : 'Show Recent Transfers'}
-                onClick={() => setExpanded((v) => !v)}
-                className="w-6 h-6 rounded-md hover:bg-white/[0.08] text-[#8B8881] hover:text-[#F2F0EC] flex items-center justify-center"
-              >
-                {expanded ? <CaretDown size={12} /> : <CaretUp size={12} />}
-              </button>
-              <button
-                type="button"
-                title="Open Full Workspace"
-                onClick={() => client.showWorkspace()}
-                className="w-6 h-6 rounded-md hover:bg-white/[0.08] text-[#8B8881] hover:text-[#F2F0EC] flex items-center justify-center"
-              >
-                <ArrowsOutSimple size={12} />
-              </button>
-              <button
-                type="button"
-                title="Hide Drop-Box"
-                onClick={() => client.windowControl('mini', 'hide')}
-                className="w-6 h-6 rounded-md hover:bg-white/[0.08] text-[#8B8881] hover:text-[#F2F0EC] flex items-center justify-center"
-              >
-                <X size={12} />
-              </button>
+        {/* Top row: % + floating title pill + close/expand buttons */}
+        <div className="drag-region relative z-10 flex items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <b
+              className={`paint-num shrink-0 ${
+                leadActive
+                  ? 'text-[46px]'
+                  : isRecentlyDone
+                    ? 'text-[32px]'
+                    : 'text-[28px]'
+              }`}
+            >
+              {leadActive
+                ? `${Math.round(leadActive.progress)}%`
+                : isRecentlyDone
+                  ? 'Saved'
+                  : 'Siphon'}
+            </b>
+
+            <div className="bg-white/95 rounded-[18px] px-3.5 py-1.5 shadow-[0_6px_16px_-10px_rgba(16,20,107,0.3)] min-w-0">
+              <div className="text-[14px] font-bold text-[#10146B] truncate max-w-[165px]">
+                {leadActive
+                  ? leadActive.title
+                  : statusFlash
+                    ? statusFlash
+                    : isRecentlyDone && latestDone
+                      ? latestDone.title
+                      : 'Ready for a link'}
+              </div>
+              <div className="text-[12.5px] font-medium text-[#3D4190] whitespace-nowrap">
+                {leadActive
+                  ? formatFriendlyEta(leadActive.etaSeconds, leadActive.phaseLabel)
+                  : isRecentlyDone
+                    ? 'Just now'
+                    : 'Drop or paste below'}
+              </div>
             </div>
           </div>
 
-          {/* Recessed Drop / Paste Slot */}
-          <div className="no-drag px-3 pb-2.5 pt-1 flex items-center gap-1.5">
+          <div className="no-drag flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              title="Open full Siphon"
+              onClick={() => client.showWorkspace()}
+              className="w-9 h-9 rounded-full bg-white/95 hover:bg-white text-[#10146B] shadow-[0_4px_12px_-6px_rgba(16,20,107,0.35)] flex items-center justify-center cursor-pointer"
+            >
+              <ArrowsOutSimple size={16} weight="bold" />
+            </button>
+            <button
+              type="button"
+              title="Close mini window"
+              onClick={() => client.windowControl('mini', 'hide')}
+              className="w-9 h-9 rounded-full bg-white/95 hover:bg-white text-[#10146B] shadow-[0_4px_12px_-6px_rgba(16,20,107,0.35)] flex items-center justify-center cursor-pointer"
+            >
+              <X size={16} weight="bold" />
+            </button>
+          </div>
+        </div>
+
+        {/* Bottom row: compact Paint pill */}
+        <div className="no-drag relative z-10">
+          <div
+            className="paint-field !py-[5px] !pr-[5px] !pl-[14px] !flex-nowrap"
+            data-tone={verdict.tone}
+          >
             <input
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && input.trim()) {
-                  triggerGrab(input);
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handlePrimaryAction();
                 }
               }}
               onPaste={(e) => {
                 const pasted = e.clipboardData.getData('text');
                 if (extractUrlsFromText(pasted).length > 0) {
                   e.preventDefault();
-                  triggerGrab(pasted);
+                  void triggerGrab(pasted);
                 }
               }}
-              placeholder={placeholderText}
-              className="flex-1 h-8 px-2.5 rounded-lg hardware-well text-[11.5px] text-[#F2F0EC] placeholder:text-[#6D6A64] focus:outline-none focus:border-[#FF541F]/60"
+              placeholder={isDragOver ? 'Drop link here' : 'Paste a link'}
+              className="!h-[42px] !text-[16px]"
             />
+            <span className="paint-lk shrink-0">
+              <LinkSimple size={19} weight="bold" />
+            </span>
             <button
               type="button"
-              onClick={handlePasteClick}
-              title="Grab directly from clipboard"
-              className="h-8 px-2.5 rounded-lg milled-key text-[#E2DFD9] flex items-center justify-center transition-colors"
+              onClick={() => void handlePrimaryAction()}
+              className="paint-btn paint-btn-go !min-h-[42px] !px-3.5 !text-[15px] shrink-0"
             >
-              <Clipboard size={13} />
-            </button>
-            <button
-              type="button"
-              onClick={() => (input.trim() ? triggerGrab(input) : handlePasteClick())}
-              title="Capture now"
-              className="h-8 w-8 rounded-lg bg-[#FF541F] hover:bg-[#FF6838] text-[#0A0807] flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.3)] transition-all active:scale-[0.96]"
-            >
-              <ArrowDown size={14} weight="bold" />
+              {verdict.kind === 'ok' ? (
+                <>
+                  <DownloadSimple size={16} weight="bold" />
+                  <span>Save</span>
+                </>
+              ) : (
+                <>
+                  <ClipboardText size={16} weight="bold" />
+                  <span>Paste</span>
+                </>
+              )}
             </button>
           </div>
-
-          {/* Live Probing Shimmer OR Active Hardware Meter */}
-          {isProbing ? (
-            <div className="h-[3px] w-full bg-white/[0.05] overflow-hidden shrink-0">
-              <div className="h-full w-1/3 bg-gradient-to-r from-transparent via-[#FF541F] to-transparent animate-siphon-shimmer" />
-            </div>
-          ) : leadActive ? (
-            <div className="h-[3px] w-full bg-[#18181C] overflow-hidden shrink-0 relative">
-              <div
-                className="h-full w-full origin-left bg-[#FF541F] transition-transform duration-200"
-                style={{ transform: `scaleX(${Math.max(0.04, leadActive.progress / 100)})` }}
-              />
-              <div className="absolute inset-0 led-track pointer-events-none" />
-            </div>
-          ) : null}
-
-          {/* Expandable Mini Transfer Drawer */}
-          {expanded && (
-            <div className="no-drag flex-1 border-t border-white/[0.07] bg-[#08080A] overflow-y-auto divide-y divide-white/[0.05]">
-              {recentJobs.length === 0 ? (
-                <div className="h-full flex items-center justify-center text-[11.5px] text-[#6D6A64] px-4 text-center">
-                  No transfers yet. Drop a video or music link from Edge above.
-                </div>
-              ) : (
-                recentJobs.map((j) => {
-                  const isAct = ACTIVE_STATUSES.has(j.status);
-                  return (
-                    <div key={j.id} className="px-3 py-2 flex items-center justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[11.5px] font-medium text-[#F2F0EC] truncate">
-                          {j.title}
-                        </div>
-                        <div className="font-mono text-[9.5px] text-[#8B8881] truncate">
-                          {isAct ? `${j.progress.toFixed(0)}% · ${j.phaseLabel}` : j.phaseLabel}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {isAct ? (
-                          <button
-                            type="button"
-                            onClick={() => client.cancelJob(j.id)}
-                            className="w-6 h-6 rounded hover:bg-[#F04438]/20 text-[#94918A] hover:text-[#FCA5A5] flex items-center justify-center"
-                          >
-                            <StopCircle size={13} />
-                          </button>
-                        ) : j.primaryFilePath ? (
-                          <button
-                            type="button"
-                            onClick={() => client.revealInFolder(j.primaryFilePath!)}
-                            className="w-6 h-6 rounded hover:bg-white/[0.08] text-[#94918A] hover:text-[#F2F0EC] flex items-center justify-center"
-                          >
-                            <FolderOpen size={13} />
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
         </div>
       </div>
     </div>

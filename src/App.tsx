@@ -1,242 +1,53 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
 import {
-  ArrowUpRight,
-  CheckCircle,
   ClipboardText,
-  DownloadSimple,
-  GearSix,
-  GitBranch,
-  MagnifyingGlass,
-  MusicNotes,
-  PictureInPicture,
-  PlugsConnected,
-  Sliders,
-  Stack,
-  StopCircle,
-  Trash,
+  FilmStrip,
+  MusicNote,
   X,
 } from '@phosphor-icons/react';
-import type { DownloadOptions, EngineSnapshot, EnqueueItemRequest, ProbeStatus } from '@shared/types';
+import type {
+  DownloadJob,
+  DownloadOptions,
+  EngineSnapshot,
+  EnqueueItemRequest,
+} from '@shared/types';
+import {
+  checkLink,
+  formatFriendlyEta,
+  friendlyErrorSummary,
+  getSignInSiteInfo,
+  isAuthRequiredError,
+} from '@shared/linkCheck';
 import { DEFAULT_PRESETS, extractUrlsFromText } from '@shared/urlUtils';
-import { applyJobProgressDeltas, getSiphonClient, isDesktopRuntime, webCompanionClient } from '@/lib/siphonClient';
-import { CommandIntake } from './components/CommandIntake';
-import { QueueList } from './components/QueueList';
-import { TitleBar } from './components/TitleBar';
+import {
+  applyJobProgressDeltas,
+  getSiphonClient,
+  isDesktopRuntime,
+  webCompanionClient,
+  type WaitingPcLink,
+} from '@/lib/siphonClient';
+import { LinkField } from './components/LinkField';
+import { LinkPcView } from './components/LinkPcView';
+import { OptionsView } from './components/OptionsView';
+import { PaintCanvas } from './components/PaintCanvas';
+import { SavedList } from './components/SavedList';
+import { SignInView } from './components/SignInView';
+import { TitleBar, type PaintView } from './components/TitleBar';
 
-const BridgeModal = lazy(() =>
-  import('./components/BridgeModal').then((m) => ({ default: m.BridgeModal }))
-);
-const JobInspector = lazy(() =>
-  import('./components/JobInspector').then((m) => ({ default: m.JobInspector }))
-);
 const MiniDropBox = lazy(() =>
   import('./components/MiniDropBox').then((m) => ({ default: m.MiniDropBox }))
-);
-const PresetsView = lazy(() =>
-  import('./components/PresetsView').then((m) => ({ default: m.PresetsView }))
-);
-const SettingsView = lazy(() =>
-  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
 );
 const StagingPicker = lazy(() =>
   import('./components/StagingPicker').then((m) => ({ default: m.StagingPicker }))
 );
-
-type NavTab = 'all' | 'active' | 'completed' | 'audio' | 'presets' | 'settings';
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const PairPhoneView = lazy(() =>
+  import('./components/PairPhoneView').then((m) => ({ default: m.PairPhoneView }))
+);
 
 const ACTIVE_STATUSES = new Set(['queued', 'resolving', 'downloading', 'muxing', 'splitting']);
-
-interface SidebarNavProps {
-  navTab: NavTab;
-  onSelectTab: (tab: NavTab) => void;
-  allCount: number;
-  activeCount: number;
-  completedCount: number;
-  audioCount: number;
-  activePresetName: string;
-  isDesktop: boolean;
-  miniOpen: boolean;
-  ytDlpAvailable: boolean;
-  ffmpegAvailable: boolean;
-  bridgeConnected: boolean;
-  globalHotkey: string;
-  onToggleMini: () => void;
-}
-
-const NAV_DEFS: Array<{ id: NavTab; label: string; icon: React.ReactNode }> = [
-  { id: 'all', label: 'Intake & Queue', icon: <Stack size={15} /> },
-  { id: 'active', label: 'Active', icon: <DownloadSimple size={15} /> },
-  { id: 'completed', label: 'Completed', icon: <CheckCircle size={15} /> },
-  { id: 'audio', label: 'Audio & Splits', icon: <MusicNotes size={15} /> },
-  { id: 'presets', label: 'Presets', icon: <Sliders size={15} /> },
-  { id: 'settings', label: 'Settings', icon: <GearSix size={15} /> },
-];
-
-const MobileNavStrip = React.memo<{
-  navTab: NavTab;
-  onSelectTab: (tab: NavTab) => void;
-}>(({ navTab, onSelectTab }) => (
-  <div className="md:hidden border-b border-white/[0.08] bg-[#0D0D0F] px-3 py-1.5 flex items-center gap-1 overflow-x-auto shrink-0">
-    {NAV_DEFS.map((item) => {
-      const active = navTab === item.id;
-      return (
-        <button
-          key={item.id}
-          type="button"
-          onClick={() => onSelectTab(item.id)}
-          className={`h-7 px-2.5 rounded-md text-[11.5px] font-medium whitespace-nowrap flex items-center gap-1.5 shrink-0 ${
-            active ? 'bg-white/[0.11] text-[#F2F0EC]' : 'text-[#8B8881] hover:text-[#E2DFD9]'
-          }`}
-        >
-          {item.icon}
-          <span>{item.label}</span>
-        </button>
-      );
-    })}
-  </div>
-));
-MobileNavStrip.displayName = 'MobileNavStrip';
-
-const SidebarNav = React.memo<SidebarNavProps>(
-  ({
-    navTab,
-    onSelectTab,
-    allCount,
-    activeCount,
-    completedCount,
-    audioCount,
-    activePresetName,
-    isDesktop,
-    miniOpen,
-    ytDlpAvailable,
-    ffmpegAvailable,
-    bridgeConnected,
-    globalHotkey,
-    onToggleMini,
-  }) => {
-    const badges: Partial<Record<NavTab, number>> = {
-      all: allCount,
-      active: activeCount,
-      completed: completedCount,
-      audio: audioCount,
-    };
-
-    return (
-      <aside className="hidden md:flex w-[220px] shrink-0 border-r border-white/[0.08] bg-[#0D0D0F] flex-col justify-between py-3 px-2.5 select-none">
-        <div className="space-y-4">
-          <div className="px-2.5 pt-0.5 font-mono text-[9.5px] uppercase tracking-[0.14em] text-[#5B5954]">
-            Deck Channels
-          </div>
-          <nav className="space-y-0.5">
-            {NAV_DEFS.map((item) => {
-              const active = navTab === item.id;
-              const badge = badges[item.id];
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onSelectTab(item.id)}
-                  className={`relative w-full h-8.5 px-2.5 rounded-lg text-[12.5px] font-medium flex items-center justify-between gap-2 transition-colors ${
-                    active
-                      ? 'text-[#F2F0EC]'
-                      : 'text-[#8B8881] hover:text-[#E2DFD9] hover:bg-white/[0.03]'
-                  }`}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="sidebar-active-pill"
-                      transition={{ type: 'spring', stiffness: 460, damping: 36 }}
-                      className="absolute inset-0 rounded-lg bg-[#18181B] border border-white/[0.09] shadow-[inset_0_1px_0_rgba(255,255,255,0.06)]"
-                    />
-                  )}
-                  <span className="relative z-10 flex items-center gap-2.5">
-                    <span className={active ? 'text-[#FF6D3E]' : 'text-[#6D6A64]'}>{item.icon}</span>
-                    <span>{item.label}</span>
-                  </span>
-                  {badge !== undefined && badge > 0 && (
-                    <span
-                      className={`relative z-10 font-mono text-[10px] px-1.5 py-px rounded ${
-                        item.id === 'active'
-                          ? 'bg-[#FF541F]/20 text-[#FF8C66]'
-                          : 'text-[#6D6A64]'
-                      }`}
-                    >
-                      {badge}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-        </div>
-
-        {/* Bottom Deck Telemetry Module */}
-        <div className="space-y-2.5 pt-3 border-t border-white/[0.07]">
-          <button
-            type="button"
-            onClick={() => onSelectTab('presets')}
-            className="w-full px-2.5 py-2 rounded-lg hardware-well hover:border-white/[0.14] text-left transition-colors"
-          >
-            <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#6D6A64]">
-              Armed Profile
-            </div>
-            <div className="mt-0.5 text-[12px] font-medium text-[#F2F0EC] truncate">
-              {activePresetName}
-            </div>
-          </button>
-
-          {isDesktop && (
-            <button
-              type="button"
-              onClick={onToggleMini}
-              className="w-full h-8 px-2.5 rounded-lg milled-key text-[11.5px] text-[#C5C2BA] hover:text-[#F2F0EC] flex items-center justify-between transition-colors"
-            >
-              <span className="flex items-center gap-2">
-                <PictureInPicture size={14} className="text-[#FF7447]" />
-                <span>Mini Drop-Box</span>
-              </span>
-              <span
-                className={`font-mono text-[9.5px] ${
-                  miniOpen ? 'text-[#38D399]' : 'text-[#6D6A64]'
-                }`}
-              >
-                {miniOpen ? 'ON' : 'OFF'}
-              </span>
-            </button>
-          )}
-
-          <div className="px-2 py-1 flex items-center justify-between gap-2 text-[10px] font-mono text-[#6D6A64] whitespace-nowrap">
-            <span className="flex items-center gap-1.5 min-w-0 truncate">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  ytDlpAvailable && ffmpegAvailable
-                    ? 'bg-[#38D399]'
-                    : isDesktop
-                      ? 'bg-[#F5A524]'
-                      : bridgeConnected
-                        ? 'bg-[#38D399]'
-                        : 'bg-[#FF541F]'
-                }`}
-              />
-              <span className="truncate">
-                {isDesktop
-                  ? ytDlpAvailable
-                    ? 'Engine Ready'
-                    : 'Check Bins'
-                  : bridgeConnected
-                    ? 'Bridge Live'
-                    : 'Web Mode'}
-              </span>
-            </span>
-            <span className="shrink-0 text-[#8B8881]">{globalHotkey || 'No key'}</span>
-          </div>
-        </div>
-      </aside>
-    );
-  }
-);
-SidebarNav.displayName = 'SidebarNav';
 
 export const App: React.FC = () => {
   const isMiniSurface =
@@ -246,61 +57,57 @@ export const App: React.FC = () => {
   const isDesktop = isDesktopRuntime();
 
   const [snapshot, setSnapshot] = useState<EngineSnapshot | null>(null);
-  const [navTab, setNavTab] = useState<NavTab>('all');
-  const [intakeText, setIntakeText] = useState('');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
+  const [view, setView] = useState<PaintView>('home');
+  const [linkText, setLinkText] = useState('');
+  const [kickSignal, setKickSignal] = useState(0);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
   const [bridgeConnected, setBridgeConnected] = useState(false);
-  const [webHeroDismissed, setWebHeroDismissed] = useState(false);
+  const [waitingQueue, setWaitingQueue] = useState<WaitingPcLink[]>(() =>
+    isDesktop ? [] : webCompanionClient.getWaitingQueue()
+  );
+  const [signInTarget, setSignInTarget] = useState<{
+    jobId?: string;
+    site: string;
+    loginUrl: string;
+  } | null>(null);
 
-  const [intakeOptions, setIntakeOptions] = useState<DownloadOptions>({
+  const [downloadOptions, setDownloadOptions] = useState<DownloadOptions>({
     ...DEFAULT_PRESETS[0].options,
   });
-  const intakeRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3000);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2900);
   }, []);
 
-  const globalKeyStateRef = useRef({
-    bridgeModalOpen: false,
-    selectedJobId: null as string | null,
-    activeProbeStatus: null as ProbeStatus | null,
-  });
-  globalKeyStateRef.current.bridgeModalOpen = bridgeModalOpen;
-  globalKeyStateRef.current.selectedJobId = selectedJobId;
-  globalKeyStateRef.current.activeProbeStatus = snapshot?.activeProbe?.status ?? null;
-
-  const activeProbeIdRef = useRef<string | null>(null);
-  activeProbeIdRef.current = snapshot?.activeProbe?.id ?? null;
-
-  const intakeOptionsRef = useRef(intakeOptions);
-  intakeOptionsRef.current = intakeOptions;
+  const kickPaint = useCallback(() => setKickSignal((k) => k + 1), []);
 
   useEffect(() => {
     let mounted = true;
     const bootstrap = async () => {
-      // Auto-pair when opened via Magic Pair Link (?bridge=...&token=...) from iPad/phone/another device
       if (!isDesktop && typeof window !== 'undefined') {
         const params = new URLSearchParams(window.location.search);
         const magicBridge = params.get('bridge');
         const magicToken = params.get('token');
+        const magicCode = params.get('code');
+
         if (magicBridge && magicToken) {
           window.history.replaceState({}, '', window.location.pathname + window.location.hash);
           const pairRes = await webCompanionClient.connectBridge(magicBridge, magicToken);
           if (mounted) {
             setBridgeConnected(pairRes.ok);
-            if (pairRes.ok) {
-              showToast('Paired with Siphon Desktop Bridge');
-            } else {
-              setBridgeModalOpen(true);
-              showToast(pairRes.error || 'Could not pair with Desktop Bridge');
-            }
+            showToast(pairRes.ok ? 'Linked to your Home PC' : pairRes.error || 'Could not link PC');
+          }
+        } else if (magicCode) {
+          window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+          const pairRes = await webCompanionClient.connectWithPairCode(magicCode);
+          if (mounted) {
+            setBridgeConnected(pairRes.ok);
+            showToast(pairRes.ok ? 'Linked to your Home PC' : pairRes.error || 'Code expired');
           }
         }
       }
@@ -313,7 +120,7 @@ export const App: React.FC = () => {
         snap.settings.presets.find((p) => p.id === snap.settings.activePresetId) ||
         snap.settings.presets[0];
       if (activePreset) {
-        setIntakeOptions({
+        setDownloadOptions({
           ...activePreset.options,
           extractionDepth: snap.settings.extractionDepth,
           perSiteSubfolder: snap.settings.perSiteSubfolder,
@@ -327,20 +134,25 @@ export const App: React.FC = () => {
     const unsub = client.onSnapshot((nextSnap) => {
       if (mounted) setSnapshot(nextSnap);
     });
-
     const unsubProgress = client.onJobProgress((deltas) => {
       if (!mounted || deltas.length === 0) return;
       setSnapshot((prev) => (prev ? applyJobProgressDeltas(prev, deltas) : prev));
     });
+    const unsubWaiting = isDesktop
+      ? () => {}
+      : webCompanionClient.onWaitingQueue((items) => {
+          if (mounted) setWaitingQueue(items);
+        });
 
     return () => {
       mounted = false;
       unsub();
       unsubProgress();
+      unsubWaiting();
     };
-  }, [client]);
+  }, [client, isDesktop, showToast]);
 
-  // Global Ctrl+V anywhere in Workspace + Escape to dismiss overlays
+  // Global Ctrl+V paste anywhere & Escape to return home
   useEffect(() => {
     if (isMiniSurface) return;
 
@@ -354,170 +166,135 @@ export const App: React.FC = () => {
       if (isEditable) return;
 
       const text = e.clipboardData?.getData('text') || '';
-      const urls = extractUrlsFromText(text);
-      if (urls.length === 0) return;
+      if (!text.trim()) return;
 
       e.preventDefault();
-      setNavTab('all');
-      setIntakeText((prev) => (prev.trim() ? `${prev.trim()}\n${text.trim()}` : text.trim()));
-      window.setTimeout(() => intakeRef.current?.focus(), 20);
-      showToast(`Pasted ${urls.length} link${urls.length > 1 ? 's' : ''} into intake`);
+      setLinkText(text.trim());
+      kickPaint();
+      if (view !== 'home' && view !== 'options') setView('home');
+      window.setTimeout(() => inputRef.current?.focus(), 20);
     };
 
-    const onGlobalKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        const cur = globalKeyStateRef.current;
-        if (cur.bridgeModalOpen) {
-          setBridgeModalOpen(false);
-        } else if (cur.selectedJobId) {
-          setSelectedJobId(null);
-        } else if (cur.activeProbeStatus && cur.activeProbeStatus !== 'probing') {
-          client.clearProbe();
-        }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && view !== 'home') {
+        setView('home');
       }
     };
 
     window.addEventListener('paste', onGlobalPaste);
-    window.addEventListener('keydown', onGlobalKeyDown);
+    window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('paste', onGlobalPaste);
-      window.removeEventListener('keydown', onGlobalKeyDown);
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [isMiniSurface, client, showToast]);
+  }, [isMiniSurface, view, kickPaint]);
 
-  const counts = useMemo(() => {
-    const jobs = snapshot?.jobs || [];
-    let active = 0;
-    let completed = 0;
-    let audio = 0;
-    for (const j of jobs) {
-      if (ACTIVE_STATUSES.has(j.status)) active++;
-      if (j.status === 'completed') completed++;
-      if (j.options.outputMode === 'audio-only' || j.options.outputMode === 'separate') audio++;
-    }
-    return {
-      all: jobs.length,
-      active,
-      completed,
-      audio,
-    };
-  }, [snapshot?.jobs]);
-
-  const filteredJobs = useMemo(() => {
-    const jobs = snapshot?.jobs || [];
-    let list = jobs;
-    if (navTab === 'active') list = jobs.filter((j) => ACTIVE_STATUSES.has(j.status));
-    else if (navTab === 'completed') list = jobs.filter((j) => j.status === 'completed');
-    else if (navTab === 'audio') {
-      list = jobs.filter(
-        (j) => j.options.outputMode === 'audio-only' || j.options.outputMode === 'separate'
-      );
-    }
-
-    const q = searchQuery.trim().toLowerCase();
-    if (q) {
-      list = list.filter(
-        (j) =>
-          j.title.toLowerCase().includes(q) ||
-          j.platform.toLowerCase().includes(q) ||
-          j.sourceUrl.toLowerCase().includes(q)
-      );
-    }
-    return list;
-  }, [snapshot?.jobs, navTab, searchQuery]);
-
-  const selectedJob = useMemo(
-    () => (snapshot?.jobs || []).find((j) => j.id === selectedJobId) || null,
-    [snapshot?.jobs, selectedJobId]
+  const hasDesktopEngine = isDesktop || bridgeConnected;
+  const verdict = useMemo(
+    () => checkLink(linkText, { hasDesktopEngine, cloudEnabled: true }),
+    [linkText, hasDesktopEngine]
   );
 
-  const isQueueTab = navTab === 'all' || navTab === 'active' || navTab === 'completed' || navTab === 'audio';
-  const isQueueTabRef = useRef(isQueueTab);
-  isQueueTabRef.current = isQueueTab;
+  const jobs = snapshot?.jobs || [];
+  const activeJobs = useMemo(
+    () => jobs.filter((j) => ACTIVE_STATUSES.has(j.status)),
+    [jobs]
+  );
+  const leadActive = activeJobs[0] || null;
+  const latestJob = jobs[0] || null;
+  const activeProbe = snapshot?.activeProbe || null;
 
-  const handleOpenBridgeModal = useCallback(() => setBridgeModalOpen(true), []);
-  const handleToggleMini = useCallback(() => {
-    client.toggleMiniDropBox();
-  }, [client]);
+  // Automatically open picker view whenever multi-item probe has results or is actively probing
+  const showPicker =
+    activeProbe !== null &&
+    (activeProbe.status === 'probing' ||
+      activeProbe.items.length > 0 ||
+      activeProbe.errors.length > 0);
 
-  const handleInspect = useCallback(
-    async (input: string) => {
-      if (!isQueueTabRef.current) setNavTab('all');
-      const batch = await client.inspectInput({
-        input,
-        depth: intakeOptionsRef.current.extractionDepth,
-      });
-      if (batch && batch.items.length > 0) {
-        setIntakeText('');
-      }
+  // Switch between Home stage (no jobs yet) and Downloading/Saved 2-column workspace (once jobs exist)
+  const hasAnyJobs = jobs.length > 0;
+
+  const handleLinkChange = useCallback(
+    (next: string) => {
+      setLinkText(next);
+      if (next.trim() && !linkText.trim()) kickPaint();
     },
-    [client]
+    [linkText, kickPaint]
   );
 
-  const handleGrabNow = useCallback(
-    async (input: string) => {
-      if (!isQueueTabRef.current) setNavTab('all');
-      setIntakeText('');
+  const handlePasteFromClipboard = useCallback(async () => {
+    const clip = (await client.readClipboardText()).trim();
+    if (!clip) {
+      inputRef.current?.focus();
+      showToast('Copy a video or song link first');
+      return;
+    }
+    setLinkText(clip);
+    kickPaint();
+  }, [client, kickPaint, showToast]);
+
+  const handleStartDownload = useCallback(
+    async (overrideInput?: string, overrideOpts?: Partial<DownloadOptions>) => {
+      const raw = (overrideInput ?? linkText).trim();
+      if (!raw) return;
+
+      const effectiveOpts: DownloadOptions = {
+        ...downloadOptions,
+        ...(overrideOpts || {}),
+      };
+
+      const v = checkLink(raw, { hasDesktopEngine, cloudEnabled: true });
+      if (v.kind === 'bad' || v.kind === 'never') {
+        showToast(v.headline);
+        return;
+      }
+
+      // On web when PC is needed: if previously linked, queue for sleeping PC; else open Link PC screen
+      if (v.kind === 'pc' && !hasDesktopEngine) {
+        if (webCompanionClient.hasSavedBridge()) {
+          const urls = extractUrlsFromText(raw);
+          webCompanionClient.queueForSleepingPc(urls[0] || raw, effectiveOpts);
+          setLinkText('');
+          setView('asleep');
+          showToast('Saved in line — starts when your PC wakes up');
+        } else {
+          setView('join');
+        }
+        return;
+      }
+
+      setLinkText('');
+      setView('home');
+      kickPaint();
+
       const res = await client.quickGrab({
-        input,
-        options: intakeOptionsRef.current,
+        input: raw,
+        options: effectiveOpts,
         fromSurface: 'workspace',
       });
+
       if (res.error) {
-        setIntakeText(input);
-        showToast(res.error);
-      } else if (res.openedPicker) {
-        showToast('Multiple items detected — select tracks to capture');
-      } else if (res.queuedCount > 0) {
-        showToast(`Capturing ${res.queuedCount} item${res.queuedCount > 1 ? 's' : ''}`);
+        if (isAuthRequiredError(res.error)) {
+          const info = getSignInSiteInfo(raw);
+          setSignInTarget({ site: info.site, loginUrl: info.loginUrl });
+          setView('signin');
+        } else {
+          setLinkText(raw);
+          showToast(friendlyErrorSummary(res.error, v.site));
+        }
       }
     },
-    [client, showToast]
+    [linkText, downloadOptions, hasDesktopEngine, client, kickPaint, showToast]
   );
 
-  const handleReadClipboard = useCallback(() => client.readClipboardText(), [client]);
-
-  const handleCancelProbe = useCallback(() => {
-    if (activeProbeIdRef.current) {
-      client.cancelProbe(activeProbeIdRef.current);
-    }
-  }, [client]);
-
-  const handleClearProbe = useCallback(() => {
-    client.clearProbe();
-  }, [client]);
-
-  const handleEnqueueItems = useCallback(
-    (items: EnqueueItemRequest[]) => {
-      client.enqueueItems(items);
-      showToast(`Queued ${items.length} capture${items.length > 1 ? 's' : ''}`);
-    },
-    [client, showToast]
-  );
-
-  const handleSelectJob = useCallback((id: string) => {
-    setSelectedJobId((prev) => (prev === id ? null : id));
-  }, []);
-
-  const handleCancelJob = useCallback((id: string) => {
-    client.cancelJob(id);
-  }, [client]);
-
-  const handleRetryJob = useCallback((id: string) => {
-    client.retryJob(id);
-  }, [client]);
-
-  const handleRemoveJob = useCallback(
-    (id: string) => {
-      setSelectedJobId((prev) => (prev === id ? null : prev));
-      client.removeJob(id);
-    },
-    [client]
-  );
-
-  const handleOpenFile = useCallback(
-    async (filePath: string) => {
-      const res = await client.openFile(filePath);
+  const handlePlayOrSave = useCallback(
+    async (job: DownloadJob) => {
+      const target = job.primaryFilePath || job.outputPaths[0];
+      if (!target) {
+        showToast('File not ready yet');
+        return;
+      }
+      const res = await client.openFile(target);
       if (res && !res.ok && res.error) {
         showToast(res.error);
       }
@@ -528,58 +305,61 @@ export const App: React.FC = () => {
   const handleRevealFolder = useCallback(
     async (filePath: string) => {
       const res = await client.revealInFolder(filePath);
-      if (res && !res.ok && res.error) {
-        showToast(res.error);
-      }
+      if (res && !res.ok && res.error) showToast(res.error);
     },
     [client, showToast]
   );
 
-  const handleCopyUrl = useCallback(
-    (url: string) => {
-      client.copyText(url);
-      showToast('Source link copied');
+  const handleSignInForJob = useCallback((job: DownloadJob) => {
+    const info = getSignInSiteInfo(job.sourceUrl);
+    setSignInTarget({ jobId: job.id, site: info.site, loginUrl: info.loginUrl });
+    setView('signin');
+  }, []);
+
+  const handleEnqueueItems = useCallback(
+    (items: EnqueueItemRequest[]) => {
+      void client.enqueueItems(items);
+      setView('home');
+      kickPaint();
+      showToast(`Saving ${items.length} item${items.length > 1 ? 's' : ''}`);
     },
-    [client, showToast]
+    [client, kickPaint, showToast]
   );
 
-  const handleCloseInspector = useCallback(() => setSelectedJobId(null), []);
+  // Compute the Paint rising wave height for every screen!
+  const paintLevel = useMemo(() => {
+    if (view === 'settings') return 0;
+    if (view === 'pair') return 10;
+    if (view === 'options') return 10;
+    if (view === 'join') return 22;
+    if (view === 'asleep') return 14;
+    if (view === 'signin') return 24;
+    if (showPicker) return 12;
 
-  const handleCopyText = useCallback(
-    (t: string) => {
-      client.copyText(t);
-      showToast('Copied to clipboard');
-    },
-    [client, showToast]
-  );
+    if (leadActive) {
+      return Math.max(6, Math.min(100, 4 + leadActive.progress * 0.96));
+    }
 
-  const handleOpenUrl = useCallback(
-    (u: string) => {
-      client.openExternalUrl(u);
-    },
-    [client]
-  );
+    if (hasAnyJobs) {
+      // Recently completed download stays filled cleanly, otherwise gentle 18% paint base
+      const recentlyFinished =
+        latestJob?.status === 'completed' &&
+        latestJob.completedAt &&
+        Date.now() - latestJob.completedAt < 12_000;
+      return recentlyFinished ? 100 : 18;
+    }
 
-  const handleReDownload = useCallback(
-    (id: string, override: Partial<DownloadOptions>) => {
-      client.retryJob(id, override);
-      showToast('Queued re-capture with new format');
-    },
-    [client, showToast]
-  );
+    return verdict.paintLevel;
+  }, [view, showPicker, leadActive, hasAnyJobs, latestJob, verdict.paintLevel]);
 
   if (!snapshot) {
     return (
       <div
         className={`w-full h-full flex items-center justify-center ${
-          isMiniSurface ? 'bg-transparent' : 'bg-[#0A0A0B] text-[#7C7973]'
+          isMiniSurface ? 'bg-transparent' : 'bg-white text-[#10146B]'
         }`}
       >
-        {!isMiniSurface && (
-          <span className="font-mono text-[11px] uppercase tracking-[0.14em]">
-            Initializing Siphon Deck...
-          </span>
-        )}
+        {!isMiniSurface && <span className="font-display text-[28px]">Siphon</span>}
       </div>
     );
   }
@@ -592,367 +372,471 @@ export const App: React.FC = () => {
     );
   }
 
-  const activePreset =
-    snapshot.settings.presets.find((p) => p.id === snapshot.settings.activePresetId) ||
-    snapshot.settings.presets[0];
+  const effectiveView: PaintView = showPicker && view === 'home' ? 'pick' : view;
+  const hasSavedBridge = !isDesktop && webCompanionClient.hasSavedBridge();
+  const isAudioMode = downloadOptions.outputMode === 'audio-only';
+
+  // Saved items list excludes the single currently-featured active job so it feels clean
+  const savedSideJobs = leadActive
+    ? jobs.filter((j) => j.id !== leadActive.id)
+    : jobs;
 
   return (
-    <div className="h-[100dvh] w-full bg-[#0A0A0B] text-[#F2F0EC] flex flex-col overflow-hidden relative">
-      <div className="siphon-grain" aria-hidden="true" />
+    <div className="relative h-[100dvh] w-full bg-white text-[#10146B] flex flex-col overflow-hidden">
+      {/* Living WebGL2 4-colour rising Paint shader */}
+      <PaintCanvas level={paintLevel} kickSignal={kickSignal} />
 
       <TitleBar
-        snapshot={snapshot}
-        activeCount={counts.active}
+        view={effectiveView}
         bridgeConnected={bridgeConnected}
-        onOpenBridgeModal={handleOpenBridgeModal}
+        hasSavedBridge={hasSavedBridge}
+        miniOpen={snapshot.activeSurface.miniOpen}
+        onNavigate={(next) => {
+          setView(next);
+          kickPaint();
+        }}
+        onReturnHome={() => {
+          if (activeProbe && activeProbe.status !== 'probing') {
+            void client.clearProbe();
+          }
+          setView('home');
+        }}
+        onOpenDownloads={() => void client.openDownloadsFolder()}
+        onToggleMini={() => void client.toggleMiniDropBox()}
       />
 
-      {/* Mobile Horizontal Navigation Strip */}
-      <MobileNavStrip navTab={navTab} onSelectTab={setNavTab} />
-
-      <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Anodized Hardware Navigation Rail */}
-        <SidebarNav
-          navTab={navTab}
-          onSelectTab={setNavTab}
-          allCount={counts.all}
-          activeCount={counts.active}
-          completedCount={counts.completed}
-          audioCount={counts.audio}
-          activePresetName={activePreset?.name || ''}
-          isDesktop={isDesktop}
-          miniOpen={snapshot.activeSurface.miniOpen}
-          ytDlpAvailable={snapshot.health.ytDlp.available}
-          ffmpegAvailable={snapshot.health.ffmpeg.available}
-          bridgeConnected={bridgeConnected}
-          globalHotkey={snapshot.settings.globalHotkey || ''}
-          onToggleMini={handleToggleMini}
-        />
-
-        {/* Main Workspace Deck */}
-        <main className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#0A0A0B]">
-          {/* Clipboard Watcher Live Banner */}
-          <AnimatePresence>
-            {snapshot.clipboardPrompt && (
-              <motion.div
-                initial={{ opacity: 0, height: 0 }}
-                animate={{ opacity: 1, height: 'auto' }}
-                exit={{ opacity: 0, height: 0 }}
-                className="border-b border-[#FF541F]/30 bg-[#FF541F]/[0.09] px-5 py-2 flex items-center justify-between gap-3 shrink-0"
+      {/* Clipboard Watcher floating Paint pill */}
+      {snapshot.clipboardPrompt && (
+        <div className="relative z-20 px-4 sm:px-7 pb-2 shrink-0">
+          <div className="max-w-[740px] mx-auto paint-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <ClipboardText size={20} weight="bold" className="text-[#1D28E0] shrink-0" />
+              <span className="font-bold text-[15px] text-[#10146B] shrink-0">
+                Copied a {snapshot.clipboardPrompt.platform} link
+              </span>
+              <span className="text-[14px] text-[#3D4190] truncate">
+                {snapshot.clipboardPrompt.url}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void client.acceptClipboardPrompt('inspect')}
+                className="paint-btn paint-btn-sm"
               >
-                <div className="flex items-center gap-2.5 min-w-0 text-[12px]">
-                  <ClipboardText size={15} className="text-[#FF8C66] shrink-0" />
-                  <span className="font-medium text-[#F2F0EC] shrink-0">
-                    {snapshot.clipboardPrompt.platform} link detected
-                  </span>
-                  <span className="font-mono text-[11px] text-[#C5A499] truncate">
-                    {snapshot.clipboardPrompt.url}
-                  </span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => client.acceptClipboardPrompt('inspect')}
-                    className="h-6.5 px-2.5 rounded-md milled-key text-[11px] text-[#F2F0EC]"
-                  >
-                    Inspect
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => client.acceptClipboardPrompt('grab')}
-                    className="h-6.5 px-2.5 rounded-md bg-[#FF541F] hover:bg-[#FF6838] text-[11px] font-semibold text-[#0A0807]"
-                  >
-                    Capture
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => client.dismissClipboardPrompt()}
-                    className="w-6 h-6 rounded-md hover:bg-white/[0.08] text-[#94918A] flex items-center justify-center"
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+                Options
+              </button>
+              <button
+                type="button"
+                onClick={() => void client.acceptClipboardPrompt('grab')}
+                className="paint-btn paint-btn-go !min-h-[40px] !text-[15px] !px-4"
+              >
+                Save it
+              </button>
+              <button
+                type="button"
+                aria-label="Dismiss"
+                onClick={() => void client.dismissClipboardPrompt()}
+                className="paint-ib !w-9 !h-9"
+              >
+                <X size={16} weight="bold" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
-          {navTab === 'presets' ? (
-            <Suspense fallback={<div className="flex-1 bg-[#0A0A0B]" />}>
-              <PresetsView
-                settings={snapshot.settings}
-                onSelectPreset={(preset) => {
-                  client.updateSettings({ activePresetId: preset.id });
-                  setIntakeOptions({
-                    ...preset.options,
-                    perSiteSubfolder: snapshot.settings.perSiteSubfolder,
-                    embedThumbnail: preset.options.embedThumbnail,
-                    downloadSubtitles: preset.options.downloadSubtitles,
-                    extractionDepth: preset.options.extractionDepth,
-                  });
-                  showToast(`Armed preset: ${preset.name}`);
-                }}
-                onSavePresets={(presets, activePresetId) => {
-                  client.updateSettings({
-                    presets,
-                    ...(activePresetId ? { activePresetId } : {}),
-                  });
-                  showToast('Presets saved');
-                }}
+      {/* Main Content Stage */}
+      <Suspense fallback={<div className="flex-1" />}>
+        {effectiveView === 'settings' ? (
+          <SettingsView
+            snapshot={snapshot}
+            onUpdate={(patch) => void client.updateSettings(patch)}
+            onOpenPair={() => setView('pair')}
+            onToast={showToast}
+          />
+        ) : effectiveView === 'pair' ? (
+          <PairPhoneView snapshot={snapshot} onToast={showToast} />
+        ) : effectiveView === 'join' ? (
+          <LinkPcView
+            onConnected={() => {
+              setBridgeConnected(true);
+              setView('home');
+              kickPaint();
+              showToast('Linked to your Home PC');
+            }}
+            onDisconnected={() => {
+              setBridgeConnected(false);
+              showToast('Unlinked from Home PC');
+            }}
+            onCancel={() => setView('home')}
+          />
+        ) : effectiveView === 'asleep' ? (
+          <main className="relative z-10 flex-1 overflow-y-auto px-5 sm:px-10 pt-4 pb-20 flex flex-col items-center justify-center text-center">
+            <div className="max-w-[560px] w-full space-y-6">
+              <div className="space-y-2">
+                <h1 className="font-display text-[40px] sm:text-[58px] text-[#10146B]">
+                  Your PC is off
+                </h1>
+                <p className="text-[18px] text-[#10146B]/85">
+                  These will save by themselves when you turn it on.
+                </p>
+              </div>
+
+              <LinkField
+                value={linkText}
+                onChange={handleLinkChange}
+                verdict={verdict}
+                placeholder="Paste another link"
+                onPasteAction={handlePasteFromClipboard}
+                onDownloadAction={() => void handleStartDownload()}
+                onLinkPcAction={() => void handleStartDownload()}
               />
-            </Suspense>
-          ) : navTab === 'settings' ? (
-            <Suspense fallback={<div className="flex-1 bg-[#0A0A0B]" />}>
-              <SettingsView
-                snapshot={snapshot}
-                onUpdate={(patch) => client.updateSettings(patch)}
-                onToast={showToast}
-              />
-            </Suspense>
-          ) : (
-            <div className="flex-1 min-h-0 flex flex-col overflow-y-auto md:overflow-hidden">
-              {/* Public Web Companion & OSS Welcome Deck (Web Mode only, hidden in Desktop App) */}
-              {!isDesktop && !bridgeConnected && !webHeroDismissed && (
-                <div className="px-4 md:px-6 pt-4 shrink-0">
-                  <div className="bezel-outer">
-                    <div className="bezel-inner px-5 py-4 space-y-3.5 relative">
-                      <button
-                        type="button"
-                        onClick={() => setWebHeroDismissed(true)}
-                        title="Hide intro card"
-                        className="absolute top-3.5 right-3.5 w-6 h-6 rounded-md hover:bg-white/[0.07] text-[#6D6A64] hover:text-[#F2F0EC] flex items-center justify-center transition-colors"
-                      >
-                        <X size={12} />
-                      </button>
 
-                      <div className="flex flex-wrap items-center gap-2 pr-6">
-                        <span className="inline-flex items-center gap-1.5 font-mono text-[9.5px] uppercase tracking-[0.14em] px-2 py-0.5 rounded bg-[#FF541F]/14 border border-[#FF541F]/35 text-[#FF8C66]">
-                          <span className="w-1.5 h-1.5 rounded-full bg-[#FF541F]" />
-                          Open Source · MIT
+              {waitingQueue.length > 0 && (
+                <div className="paint-card p-5 text-left">
+                  <ul className="divide-y divide-[#10146B]/12">
+                    {waitingQueue.map((item) => (
+                      <li key={item.id} className="flex items-center gap-3.5 py-2.5">
+                        <span className="w-12 h-12 rounded-2xl bg-[#E9EBFF] grid place-items-center text-[#1D28E0] shrink-0">
+                          {item.isSong ? <MusicNote size={22} weight="bold" /> : <FilmStrip size={22} weight="bold" />}
                         </span>
-                        <span className="font-mono text-[9.5px] uppercase tracking-[0.12em] text-[#7C7973]">
-                          Windows Desktop Deck + Web Companion
-                        </span>
-                      </div>
-
-                      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
-                        <div className="space-y-1 max-w-2xl">
-                          <h1 className="font-display text-[19px] sm:text-[22px] font-bold tracking-[-0.02em] text-[#F2F0EC] leading-tight">
-                            3-tier video &amp; audio capture deck.
-                          </h1>
-                          <p className="text-[12.5px] text-[#9E9B94] leading-relaxed">
-                            Grab direct <span className="font-mono text-[11.5px] text-[#C5C2BA]">.mp4/.mp3/.m3u8</span> links right in this browser, pair with Siphon Desktop for X, TikTok, YouTube, Spotify, clip trims &amp; video/WAV splits, or fork and contribute on GitHub.
-                          </p>
+                        <div className="flex-1 min-w-0">
+                          <b className="block text-[16px] font-bold truncate">{item.title}</b>
+                          <span className="block text-[14.5px] text-[#3D4190] truncate">
+                            {item.site}, waiting
+                          </span>
                         </div>
-
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          <a
-                            href="https://github.com/iice257/siphon"
-                            target="_blank"
-                            rel="noreferrer"
-                            className="h-8.5 px-3.5 rounded-full bg-[#FF541F] hover:bg-[#FF6838] text-[12px] font-semibold text-[#0A0807] inline-flex items-center gap-1.5 transition-all shadow-[0_6px_20px_-6px_rgba(255,84,31,0.6)]"
-                          >
-                            <GitBranch size={13} weight="bold" />
-                            <span>Get on GitHub</span>
-                            <ArrowUpRight size={12} weight="bold" />
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => setBridgeModalOpen(true)}
-                            className="h-8.5 px-3.5 rounded-full milled-key text-[12px] font-medium text-[#E2DFD9] hover:text-white inline-flex items-center gap-1.5 transition-all"
-                          >
-                            <PlugsConnected size={13} />
-                            <span>Pair Desktop Bridge</span>
-                          </button>
-                          <a
-                            href="https://github.com/iice257/siphon/blob/main/CONTRIBUTING.md"
-                            target="_blank"
-                            rel="noreferrer"
-                            className="h-8.5 px-3 rounded-full milled-key text-[11.5px] text-[#A9A69E] hover:text-[#F2F0EC] inline-flex items-center gap-1 transition-all"
-                          >
-                            <span>Contribute</span>
-                            <ArrowUpRight size={11} />
-                          </a>
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-white/[0.06] font-mono text-[10.5px]">
-                        <div className="px-2.5 py-1.5 rounded-lg hardware-well flex items-center gap-2">
-                          <span className="text-[#FF7447] shrink-0">01</span>
-                          <span className="text-[#C5C2BA] truncate">Direct streams, yt-dlp &amp; Spotify</span>
-                        </div>
-                        <div className="px-2.5 py-1.5 rounded-lg hardware-well flex items-center gap-2">
-                          <span className="text-[#FF7447] shrink-0">02</span>
-                          <span className="text-[#C5C2BA] truncate">HTML scanner + 1-hop link follower</span>
-                        </div>
-                        <div className="px-2.5 py-1.5 rounded-lg hardware-well flex items-center gap-2">
-                          <span className="text-[#FF7447] shrink-0">03</span>
-                          <span className="text-[#C5C2BA] truncate">Hidden Chromium stream sniffer</span>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                        <button
+                          type="button"
+                          aria-label="Remove"
+                          onClick={() => webCompanionClient.removeWaitingItem(item.id)}
+                          className="paint-ib !w-9 !h-9"
+                        >
+                          <X size={17} weight="bold" />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
 
-              {/* Top Intake Well & Staging Drawer */}
-              <div className="px-4 md:px-6 pt-5 pb-4 space-y-3.5 shrink-0">
-                <CommandIntake
-                  value={intakeText}
-                  onValueChange={setIntakeText}
-                  options={intakeOptions}
-                  onOptionsChange={setIntakeOptions}
-                  isProbing={snapshot.activeProbe?.status === 'probing'}
-                  onInspect={handleInspect}
-                  onGrabNow={handleGrabNow}
-                  onReadClipboard={handleReadClipboard}
-                  externalInputRef={intakeRef}
-                />
-
-                <AnimatePresence>
-                  {snapshot.activeProbe && (
-                    <Suspense fallback={null}>
-                      <StagingPicker
-                        batch={snapshot.activeProbe}
-                        baseOptions={intakeOptions}
-                        onCancelProbe={handleCancelProbe}
-                        onClear={handleClearProbe}
-                        onEnqueue={handleEnqueueItems}
-                      />
-                    </Suspense>
-                  )}
-                </AnimatePresence>
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setView('join')}
+                  className="paint-link text-[15px]"
+                >
+                  Change linked PC
+                </button>
               </div>
+            </div>
+          </main>
+        ) : effectiveView === 'options' ? (
+          <OptionsView
+            linkValue={linkText}
+            verdict={verdict}
+            options={downloadOptions}
+            presets={snapshot.settings.presets}
+            activePresetId={snapshot.settings.activePresetId}
+            onChangeOptions={setDownloadOptions}
+            onSelectPreset={(p) => {
+              void client.updateSettings({ activePresetId: p.id });
+              setDownloadOptions({
+                ...p.options,
+                perSiteSubfolder: snapshot.settings.perSiteSubfolder,
+              });
+            }}
+            onDownload={() => void handleStartDownload()}
+            onCancel={() => setView('home')}
+          />
+        ) : effectiveView === 'signin' && signInTarget ? (
+          <SignInView
+            site={signInTarget.site}
+            loginUrl={signInTarget.loginUrl}
+            onSignIn={(url) => {
+              void client.openSiteLoginWindow(url);
+              showToast(`Sign in to ${signInTarget.site}, then click Try again`);
+              setView('home');
+            }}
+            onSkip={() => {
+              setSignInTarget(null);
+              setView('home');
+            }}
+          />
+        ) : effectiveView === 'pick' && activeProbe ? (
+          <StagingPicker
+            batch={activeProbe}
+            baseOptions={downloadOptions}
+            onCancelProbe={() => void client.cancelProbe(activeProbe.id)}
+            onClear={() => {
+              void client.clearProbe();
+              setView('home');
+            }}
+            onEnqueue={handleEnqueueItems}
+          />
+        ) : !hasAnyJobs ? (
+          /* HOME / FIRST OPEN: Centered, calm, one thing at a time */
+          <main className="relative z-10 flex-1 overflow-y-auto flex flex-col items-center justify-center text-center px-5 pb-24 gap-6">
+            <h1 className="font-display text-[42px] sm:text-[64px] md:text-[74px] text-[#10146B] max-w-[14ch] text-balance">
+              {verdict.headline}
+            </h1>
 
-              {/* Queue Control Strip */}
-              <div className="px-6 pb-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-2.5">
-                  <h2 className="font-mono text-[10.5px] font-semibold uppercase tracking-[0.12em] text-[#8B8881]">
-                    {navTab === 'all'
-                      ? 'Transfer Queue'
-                      : navTab === 'active'
-                        ? 'Active Captures'
-                        : navTab === 'completed'
-                          ? 'Completed Media'
-                          : 'Audio & Split Tracks'}
-                  </h2>
-                  <span className="font-mono text-[10.5px] px-1.5 py-px rounded bg-white/[0.04] text-[#6D6A64]">
-                    {String(filteredJobs.length).padStart(2, '0')}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <div className="relative">
-                    <MagnifyingGlass
-                      size={12}
-                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#6D6A64]"
-                    />
-                    <input
-                      type="text"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Filter transfers..."
-                      className="h-7 w-44 pl-7 pr-2.5 rounded-lg hardware-well text-[11.5px] text-[#F2F0EC] placeholder:text-[#5B5954] focus:outline-none focus:border-[#FF541F]/50"
-                    />
-                  </div>
-
-                  {counts.active > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => client.cancelAllActive()}
-                      className="h-7 px-2.5 rounded-lg bg-[#F04438]/10 hover:bg-[#F04438]/18 border border-[#F04438]/30 text-[11px] text-[#FCA5A5] inline-flex items-center gap-1"
-                    >
-                      <StopCircle size={12} />
-                      <span>Abort Active</span>
-                    </button>
-                  )}
-
-                  {counts.all > counts.active && (
-                    <button
-                      type="button"
-                      onClick={() => client.clearFinishedJobs()}
-                      className="h-7 px-2.5 rounded-lg milled-key text-[11px] text-[#A9A69E] hover:text-[#F2F0EC] inline-flex items-center gap-1"
-                    >
-                      <Trash size={12} />
-                      <span>Clear Done</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {/* Virtualized Scrollable Transfer Feed */}
-              <QueueList
-                jobs={filteredJobs}
-                selectedJobId={selectedJobId}
-                onSelectJob={handleSelectJob}
-                onCancel={handleCancelJob}
-                onRetry={handleRetryJob}
-                onRemove={handleRemoveJob}
-                onOpenFile={handleOpenFile}
-                onRevealFolder={handleRevealFolder}
-                onCopyUrl={handleCopyUrl}
-                emptyTitle={
-                  navTab === 'active'
-                    ? 'Deck idle — no active captures'
-                    : 'Drop a link, press Ctrl+V, or hit Alt+Shift+S'
-                }
-                emptySubtitle={
-                  navTab === 'active'
-                    ? 'Queued downloads, FFmpeg muxing, clip trims, and separate video+audio splits appear here live.'
-                    : 'Captures X, TikTok, YouTube, YouTube Music, Spotify tracks & playlists, SoundCloud, direct .mp4/.mp3/.m3u8 streams, 1-hop linked videos, and JS players.'
-                }
+            <div className="w-full max-w-[680px]">
+              <LinkField
+                inputRef={inputRef}
+                value={linkText}
+                onChange={handleLinkChange}
+                verdict={verdict}
+                onPasteAction={handlePasteFromClipboard}
+                onDownloadAction={() => void handleStartDownload()}
+                onLinkPcAction={() => {
+                  if (webCompanionClient.hasSavedBridge()) {
+                    void handleStartDownload();
+                  } else {
+                    setView('join');
+                  }
+                }}
               />
             </div>
-          )}
-        </main>
 
-        {/* Contextual Signal Inspector */}
-        <AnimatePresence>
-          {selectedJob && isQueueTab && (
-            <Suspense fallback={null}>
-              <JobInspector
-                job={selectedJob}
-                onClose={handleCloseInspector}
-                onOpenFile={handleOpenFile}
+            <div className="flex flex-col items-center gap-3 max-w-[540px]">
+              <p
+                className={`text-[18px] sm:text-[19px] leading-relaxed text-[#10146B] ${
+                  verdict.kind === 'ok'
+                    ? 'bg-white/95 rounded-[26px] px-5 py-2.5 shadow-[0_8px_24px_-14px_rgba(16,20,107,0.3)]'
+                    : ''
+                }`}
+              >
+                {verdict.subtext}
+              </p>
+
+              {/* Extra choices stay hidden until a valid link is in the box */}
+              {verdict.kind === 'ok' ? (
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+                  <span className="paint-seg">
+                    <button
+                      type="button"
+                      aria-pressed={!isAudioMode}
+                      onClick={() =>
+                        setDownloadOptions((o) => ({ ...o, outputMode: 'video+audio' }))
+                      }
+                    >
+                      Video
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={isAudioMode}
+                      onClick={() =>
+                        setDownloadOptions((o) => ({ ...o, outputMode: 'audio-only' }))
+                      }
+                    >
+                      Sound only
+                    </button>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setView('options')}
+                    className="paint-link bg-white/90 rounded-full px-3.5"
+                  >
+                    More options
+                  </button>
+                </div>
+              ) : verdict.kind === 'empty' && !hasDesktopEngine ? (
+                <p className="text-[15.5px] text-[#10146B]/80">
+                  TikTok, Instagram, X, Spotify and SoundCloud work right here. YouTube needs Siphon on your PC.
+                </p>
+              ) : verdict.kind === 'pc' && !hasDesktopEngine ? (
+                <a
+                  href="https://github.com/iice257/siphon/releases/latest"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="paint-link"
+                >
+                  I don&apos;t have Siphon on my PC
+                </a>
+              ) : null}
+            </div>
+          </main>
+        ) : (
+          /* ACTIVE / SAVED 2-COLUMN PAINT WORKSPACE */
+          <main className="relative z-10 flex-1 min-h-0 overflow-y-auto px-4 sm:px-7 pt-1 pb-7">
+            <div className="max-w-[1160px] mx-auto min-h-full grid grid-cols-1 lg:grid-cols-[1fr_390px] gap-6 lg:gap-8 items-start">
+              {/* Left column: Paste another link + giant live % hero */}
+              <section className="flex flex-col min-h-[380px] lg:min-h-[540px]">
+                <div className="space-y-2.5">
+                  <LinkField
+                    inputRef={inputRef}
+                    value={linkText}
+                    onChange={handleLinkChange}
+                    verdict={verdict}
+                    placeholder="Paste another link"
+                    onPasteAction={handlePasteFromClipboard}
+                    onDownloadAction={() => void handleStartDownload()}
+                    onLinkPcAction={() => setView('join')}
+                  />
+
+                  {verdict.kind === 'ok' && (
+                    <div className="flex flex-wrap items-center gap-3 pl-2">
+                      <span className="paint-seg">
+                        <button
+                          type="button"
+                          aria-pressed={!isAudioMode}
+                          onClick={() =>
+                            setDownloadOptions((o) => ({ ...o, outputMode: 'video+audio' }))
+                          }
+                        >
+                          Video
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={isAudioMode}
+                          onClick={() =>
+                            setDownloadOptions((o) => ({ ...o, outputMode: 'audio-only' }))
+                          }
+                        >
+                          Sound only
+                        </button>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setView('options')}
+                        className="paint-link bg-white/90 rounded-full px-3"
+                      >
+                        More options
+                      </button>
+                    </div>
+                  )}
+
+                  {(verdict.kind === 'bad' || verdict.kind === 'never') && (
+                    <div className="inline-block bg-white/95 rounded-2xl px-4 py-2 text-[15px] font-semibold text-[#D92D2D] shadow-sm">
+                      {verdict.headline}. {verdict.subtext}
+                    </div>
+                  )}
+                </div>
+
+                {/* Centered giant progress readout */}
+                <div className="flex-1 flex flex-col items-center justify-center text-center py-8 gap-3">
+                  {leadActive ? (
+                    <>
+                      <div className="paint-num text-[92px] sm:text-[138px] lg:text-[156px]">
+                        {Math.round(leadActive.progress)}%
+                      </div>
+                      <div className="bg-white rounded-[30px] px-6 py-3.5 flex items-center gap-5 text-left shadow-[0_14px_34px_-18px_rgba(16,20,107,0.35)] max-w-full">
+                        <div className="min-w-0">
+                          <h2 className="font-display text-[24px] sm:text-[27px] text-[#10146B] truncate max-w-[290px] sm:max-w-[360px]">
+                            {leadActive.title}
+                          </h2>
+                          <p className="text-[16px] text-[#3D4190] mt-0.5">
+                            {formatFriendlyEta(leadActive.etaSeconds, leadActive.phaseLabel)}
+                            {!isDesktop && bridgeConnected ? ', on your PC' : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void client.cancelJob(leadActive.id)}
+                          className="paint-btn paint-btn-sm shrink-0"
+                        >
+                          Stop
+                        </button>
+                      </div>
+                    </>
+                  ) : latestJob?.status === 'completed' ? (
+                    <>
+                      <div className="paint-num text-[66px] sm:text-[92px]">Saved</div>
+                      <div className="bg-white rounded-[30px] px-6 py-3.5 flex items-center gap-5 text-left shadow-[0_14px_34px_-18px_rgba(16,20,107,0.35)] max-w-full">
+                        <div className="min-w-0">
+                          <h2 className="font-display text-[23px] sm:text-[26px] text-[#10146B] truncate max-w-[290px] sm:max-w-[360px]">
+                            {latestJob.title}
+                          </h2>
+                          <p className="text-[15.5px] text-[#3D4190] mt-0.5">
+                            {latestJob.platform} · Ready to watch
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handlePlayOrSave(latestJob)}
+                          className="paint-btn paint-btn-go !min-h-[44px] !text-[15.5px] !px-5 shrink-0"
+                        >
+                          {isDesktop ? 'Play' : 'Save here'}
+                        </button>
+                      </div>
+                    </>
+                  ) : latestJob?.status === 'failed' ? (
+                    <div className="paint-card p-6 max-w-[460px] space-y-3 text-center">
+                      <h2 className="font-display text-[30px] text-[#10146B]">
+                        {isAuthRequiredError(latestJob.error)
+                          ? `Sign in to ${getSignInSiteInfo(latestJob.sourceUrl).site}`
+                          : 'Could not save that one'}
+                      </h2>
+                      <p className="text-[16px] text-[#3D4190]">
+                        {friendlyErrorSummary(latestJob.error, latestJob.platform)}
+                      </p>
+                      <div className="flex items-center justify-center gap-3 pt-1">
+                        {isAuthRequiredError(latestJob.error) ? (
+                          <button
+                            type="button"
+                            onClick={() => handleSignInForJob(latestJob)}
+                            className="paint-btn paint-btn-go !min-h-[46px] !text-[16px]"
+                          >
+                            Sign in
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => void client.retryJob(latestJob.id)}
+                            className="paint-btn paint-btn-go !min-h-[46px] !text-[16px]"
+                          >
+                            Try again
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="font-display text-[46px] sm:text-[60px] text-[#10146B]">
+                        Ready for another
+                      </div>
+                      <p className="text-[17.5px] text-[#3D4190]">
+                        Paste any video or song link up top.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Right column: Crisp white Saved list */}
+              <SavedList
+                jobs={savedSideJobs}
+                isDesktop={isDesktop}
+                onPlayOrSave={handlePlayOrSave}
                 onRevealFolder={handleRevealFolder}
-                onCopyText={handleCopyText}
-                onOpenUrl={handleOpenUrl}
-                onReDownload={handleReDownload}
+                onRetry={(id, override) => {
+                  void client.retryJob(id, override);
+                  kickPaint();
+                }}
+                onRemove={(id) => void client.removeJob(id)}
+                onCopyUrl={(url) => {
+                  void client.copyText(url);
+                  showToast('Link copied');
+                }}
+                onSignInForJob={handleSignInForJob}
+                onClearFinished={() => {
+                  void client.clearFinishedJobs();
+                  showToast('Cleared finished items');
+                }}
               />
-            </Suspense>
-          )}
-        </AnimatePresence>
-      </div>
-
-      {/* Hardware Toast Notification */}
-      <AnimatePresence>
-        {toastMsg && (
-          <motion.div
-            initial={{ opacity: 0, y: 12, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 10, scale: 0.96 }}
-            transition={{ duration: 0.2 }}
-            className="fixed bottom-4 right-5 z-50 px-3.5 py-2 rounded-xl bg-[#151518]/96 border border-white/[0.12] shadow-[0_14px_34px_-8px_rgba(0,0,0,0.9)] text-[12px] text-[#F2F0EC] flex items-center gap-2"
-          >
-            <span className="w-1.5 h-1.5 rounded-full bg-[#FF541F]" />
-            <span>{toastMsg}</span>
-          </motion.div>
+            </div>
+          </main>
         )}
-      </AnimatePresence>
+      </Suspense>
 
-      {/* Web Companion Bridge Modal */}
-      <AnimatePresence>
-        {bridgeModalOpen && (
-          <Suspense fallback={null}>
-            <BridgeModal
-              onClose={() => setBridgeModalOpen(false)}
-              onConnectionChange={(ok) => {
-                setBridgeConnected(ok);
-                if (ok) showToast('Paired with Siphon Desktop Bridge');
-              }}
-            />
-          </Suspense>
-        )}
-      </AnimatePresence>
+      {/* Subtle cobalt Toast Pill */}
+      {toastMsg && (
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-full bg-[#10146B] text-white text-[15px] font-semibold shadow-[0_12px_28px_-8px_rgba(16,20,107,0.55)] pointer-events-none">
+          {toastMsg}
+        </div>
+      )}
     </div>
   );
 };

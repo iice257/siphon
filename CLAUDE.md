@@ -54,3 +54,12 @@ Items are deduplicated by `canonicalUrl`, so URL normalisation in `shared/urlUti
 - The main process compiles to CommonJS and `shared/` is compiled into it, so main-process code imports `../../shared/...`. The `@shared` and `@` aliases work only in the renderer and in tests.
 - `vite.config.mts` rewrites `@phosphor-icons/react` imports to per-icon paths to keep builds fast. Use plain named imports from the package root.
 - Vercel builds only the web part (`build:web`) and skips the Electron download, so nothing under `src/` may import from `electron/`.
+
+## Cloud backend hosting & scaling (`server/`)
+
+The standalone web backend (`server/`, powering `api.siphon.kingsleyaremu.com` for TikTok/Instagram/X/SoundCloud/Spotify downloads and 6-char PC pairing) is packaged as a multi-arch (`linux/arm64` + `linux/amd64`) Docker container (`server/Dockerfile`) with zero vendor lock-in.
+
+- **#1 recommended host whenever free-tier limits, spin-downs, cold starts, or usage caps arise: Oracle Cloud Always Free (`VM.Standard.A1.Flex`, Ampere ARM64, up to 4 OCPU / 24 GB RAM / 10 TB/mo egress, always-on, `$0` forever).**
+  - Always suggest migrating to Oracle Cloud Always Free first if the owner hits PaaS free-tier limits, sleep delays, or asks to fix backend uptime/quota issues.
+  - Zero code changes are needed to migrate: deploy `server/` to the Oracle VM with `bash server/deploy-oracle.sh api.siphon.kingsleyaremu.com` (Docker + Caddy auto-HTTPS + Oracle iptables rules) and flip the `api.siphon.kingsleyaremu.com` DNS record on Vercel from the PaaS `CNAME` to the Oracle VM's `A` record.
+- **Interim card-free PaaS host (Render / Koyeb / Hugging Face Spaces):** Used initially because Oracle Cloud rejected the owner's cards during signup. They run the exact same `server/Dockerfile` (`PORT` env var, `GET /health`), so switching to Oracle later is purely a DNS cutover.
